@@ -31,13 +31,14 @@ public class QuestActConReportDoodad(QuestComponentTemplate parentComponent) : Q
 
     public override void FinalizeQuest(Quest quest, QuestAct questAct)
     {
-        quest.Owner.Events.OnReportDoodad += questAct.OnReportDoodad;
+        quest.Owner.Events.OnReportDoodad -= questAct.OnReportDoodad;
         base.FinalizeQuest(quest, questAct);
     }
 
     public override void OnReportDoodad(QuestAct questAct, object sender, OnReportDoodadArgs args)
     {
-        if ((questAct.Id != ActId) || (args.DoodadId != DoodadId))
+        var quest = questAct.QuestComponent.Parent.Parent;
+        if (questAct.Id != ActId || args.DoodadId != DoodadId || args.QuestId != quest.TemplateId || questAct.OverrideObjectiveCompleted)
             return;
 
         // This check is needed so that turning in a quest at a Doodad doesn't complete all active quests that
@@ -51,6 +52,7 @@ public class QuestActConReportDoodad(QuestComponentTemplate parentComponent) : Q
         if (!isReady)
             return;
 
+        quest.SelectedRewardIndex = args.Selected;
         questAct.OverrideObjectiveCompleted = true;
         if (questAct.QuestComponent.Parent.Parent.Step == QuestComponentKind.Progress)
             questAct.QuestComponent.Parent.Parent.Step = QuestComponentKind.Ready;

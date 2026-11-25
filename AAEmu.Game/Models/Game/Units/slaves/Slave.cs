@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Numerics;
@@ -25,7 +25,7 @@ using AAEmu.Game.Models.Game.Units.Static;
 using AAEmu.Game.Models.StaticValues;
 using AAEmu.Game.Physics;
 
-using Jitter2.Dynamics;
+using AAEmu.Game.Models.Game.Models;
 
 using MySql.Data.MySqlClient;
 
@@ -52,68 +52,22 @@ public class Slave : Unit
     public DateTime SpawnTime { get; init; }
     public sbyte ThrottleRequest { get; set; }
     public sbyte Throttle { get; set; }
-    /// <summary>Sub-sbyte smoothing so rudder/throttle do not stair-step when quantized for physics and packets.</summary>
-    public float ThrottleSmoothed { get; set; }
     public float Speed { get; set; }
-    /// <summary>
-    /// Last non-zero movement direction sign for ship handling (-1 backward, +1 forward).
-    /// Used to keep steering behavior stable when speed hovers around zero.
-    /// </summary>
-    public sbyte LastMoveDirSign { get; set; } = 1;
     public sbyte SteeringRequest { get; set; }
     public sbyte Steering { get; set; }
-    public float SteeringSmoothed { get; set; }
     public sbyte Rpm { get; set; }
     public float RotSpeed { get; set; }
-    /// <summary>Smoothed 0.9..1 multiplier: forward speed loss while turning.</summary>
-    public float TurnSpeedVelocityMul { get; set; } = 1f;
-    /// <summary>Visual-only bank angle (radians) applied to ship movement replication.</summary>
-    public float BankAngle { get; set; }
-    /// <summary>Visual-only ground pitch angle (radians) for ships beached on terrain.</summary>
-    public float GroundPitchAngle { get; set; }
-    /// <summary>Grounded contact side hint: true when grounding happened while moving backward (stern-side).</summary>
-    public bool GroundedByStern { get; set; }
-    /// <summary>Grounded state from previous physics tick (used to detect water->ground transition).</summary>
-    public bool GroundedLastTick { get; set; }
-    /// <summary>How long ship stays grounded with near-zero speed while player keeps throttle input.</summary>
-    public float GroundStuckTime { get; set; }
-    /// <summary>Smoothed 0..1 assist strength used to help unstuck from shoal.</summary>
-    public float GroundEscapeAssist { get; set; }
-    /// <summary>Latched "ground contact" state to avoid shoreline jitter.</summary>
-    public bool GroundContactLatched { get; set; }
-    /// <summary>Smoothed terrain height at the active hull probe point.</summary>
-    public float GroundContactFloorSmoothed { get; set; }
-    /// <summary>Smoothed terrain height sampled in front of the hull (for visual pitch).</summary>
-    public float GroundPitchFrontFloorSmoothed { get; set; }
-    /// <summary>Smoothed terrain height sampled behind the hull (for visual pitch).</summary>
-    public float GroundPitchBackFloorSmoothed { get; set; }
-    /// <summary>True after first pitch floor samples; cleared when leaving shoal/latched-ground pitch path.</summary>
-    public bool GroundPitchFloorSmoothingSeeded { get; set; }
-    /// <summary>Phase (rad) for visual wave pitch on water; not replicated as state, only drives local sine.</summary>
-    public float WavePitchPhase { get; set; }
-    /// <summary>True after first contact-floor sample while not latched.</summary>
-    public bool GroundContactFloorSmoothingSeeded { get; set; }
-    /// <summary>Time (seconds) since ground contact was latched.</summary>
-    public float GroundContactLatchedTime { get; set; }
-    /// <summary>Seconds accumulated toward periodic hull damage while beached.</summary>
-    public float ShoreGroundDamageSecondsAccumulator { get; set; }
-    /// <summary>Set during ship vs cliff/doodad/barrier resolve when hull overlap was actively corrected this tick.</summary>
-    public bool StaticObstacleHullDamageContactActive { get; set; }
-    /// <summary>Seconds accumulated toward periodic hull damage while against static obstacles.</summary>
-    public float StaticObstacleHullDamageSecondsAccumulator { get; set; }
-    /// <summary>Continuous time without static-obstacle contact; used to reset accumulator after a gap.</summary>
-    public float StaticObstacleHullDamageNoContactSeconds { get; set; }
-    /// <summary>Per other-ship cooldown (seconds) for hull-collision %HP.</summary>
-    public Dictionary<uint, float> ShipHullCollisionDamageCooldownByOtherShipId { get; } = new();
     public short RotationZ { get; set; }
     public float RotationDegrees { get; set; }
     public sbyte AttachPointId { get; init; } = -1;
     public uint OwnerObjId { get; init; }
-    public virtual RigidBody RigidBody { get; set; }
+    internal float FittedCollisionMass { get; init; }
+    public ShipModel ShipModel { get; internal set; }
+    private volatile ShipPhysicsState _physicsState;
+    public ShipPhysicsState PhysicsState { get => _physicsState; internal set => _physicsState = value; }
     public SlaveSpawner Spawner { get; set; }
     public Task LeaveTask { get; set; }
     public CancellationTokenSource CancelTokenSource { get; set; }
-    public ShipController ShipController { get; set; }
     /// <summary>Ship harpoon rope / skill-controller sync.</summary>
     public ShipHarpoonRopeState HarpoonRope;
     public List<uint> Skills { get; set; }
@@ -690,72 +644,14 @@ public class Slave : Unit
     /// </summary>
     public void CreateWaterAndLandSurfaceCache()
     {
-        var world = WorldManager.Instance.GetWorldByZone(Transform.ZoneId);
+        var world = WorldManager.Instance.GetWorld(Transform.WorldId);
         if (world == null) return;
 
         CachedFloorLevel = world.GetHeight(Transform.World.Position.X, Transform.World.Position.Y);
-        CachedWaterSurface = world.Water.GetWaterSurface(Transform.World.Position, out var cachedWaterFlow);
+        CachedWaterSurface = world.GetWaterSurface(Transform.World.Position, out var cachedWaterFlow);
         CachedWaterFlow = cachedWaterFlow;
     }
 
-    /// <summary>
-    /// While <see cref="GroundContactLatched"/> (beached on shore), advances time toward hull damage dealt once per second.
-    /// </summary>
-    public void TickBeachedHullDamage(TimeSpan deltaTime)
-    {
-        if (!GroundContactLatched)
-        {
-            ShoreGroundDamageSecondsAccumulator = 0f;
-            return;
-        }
-
-        const float IntervalSec = 1f;
-        const int PercentPerTick = 1;
-
-        var dt = (float)deltaTime.TotalSeconds;
-        if (dt <= 0f)
-            return;
-
-        ShoreGroundDamageSecondsAccumulator += dt;
-        while (ShoreGroundDamageSecondsAccumulator >= IntervalSec)
-        {
-            ShoreGroundDamageSecondsAccumulator -= IntervalSec;
-            ApplyFloorCollisionDamageImmediate(PercentPerTick, isPercent: true);
-        }
-    }
-
-    /// <summary>
-    /// While in contact with static obstacles, advances time toward hull damage dealt once per second.
-    /// </summary>
-    public void TickStaticObstacleHullDamage(TimeSpan deltaTime)
-    {
-        const float IntervalSec = 1f;
-        const int PercentPerTick = 1;
-        const float ResetAccumulatorAfterNoContactSec = 0.35f;
-
-        var dt = (float)deltaTime.TotalSeconds;
-        if (dt <= 0f)
-            return;
-
-        if (StaticObstacleHullDamageContactActive)
-        {
-            StaticObstacleHullDamageNoContactSeconds = 0f;
-            StaticObstacleHullDamageSecondsAccumulator += dt;
-            while (StaticObstacleHullDamageSecondsAccumulator >= IntervalSec)
-            {
-                StaticObstacleHullDamageSecondsAccumulator -= IntervalSec;
-                ApplyFloorCollisionDamageImmediate(PercentPerTick, isPercent: true);
-            }
-        }
-        else
-        {
-            StaticObstacleHullDamageNoContactSeconds += dt;
-            if (StaticObstacleHullDamageNoContactSeconds >= ResetAccumulatorAfterNoContactSec)
-                StaticObstacleHullDamageSecondsAccumulator = 0f;
-        }
-    }
-
-    /// <summary>Immediate hull damage from floor/collision (percent of MaxHp when isPercent).</summary>
     public void ApplyFloorCollisionDamageImmediate(int damage, bool isPercent = true, KillReason killReason = KillReason.Damage)
     {
         if (isPercent)
@@ -766,25 +662,6 @@ public class Slave : Unit
 
         var oldHp = Hp;
         ReduceCurrentHp(this, damage, killReason);
-        var dealt = oldHp - Hp;
-        if (dealt <= 0)
-            return;
-
-        BroadcastPacket(new SCEnvDamagePacket(EnvSource.Collision, ObjId, (uint)dealt), true);
-    }
-
-    /// <summary>Hull damage from ship–ship collision (damagePercent of MaxHp).</summary>
-    internal void ApplyShipHullCollisionDamage(Slave attacker, int damagePercent)
-    {
-        if (damagePercent <= 0 || Hp <= 0)
-            return;
-
-        var damage = MaxHp * damagePercent / 100;
-        if (damage <= 0)
-            return;
-
-        var oldHp = Hp;
-        ReduceCurrentHp(attacker, damage, KillReason.Damage);
         var dealt = oldHp - Hp;
         if (dealt <= 0)
             return;
@@ -871,7 +748,7 @@ public class Slave : Unit
                         newDoodad.Faction = FactionManager.Instance.GetFaction(FactionsEnum.Friendly);
 
                         var floor = WorldManager.Instance.GetHeight(newDoodad.Transform);
-                        var surface = WorldManager.Instance.GetWorld(doodad.Transform.WorldId)?.Water?.GetWaterSurface(newDoodad.Transform.World.Position, out _) ?? 0f;
+                        var surface = WorldManager.Instance.GetWorld(doodad.Transform.WorldId)?.GetWaterSurface(newDoodad.Transform.World.Position, out _) ?? 0f;
                         var depth = surface - floor;
 
                         // It seems that when the water is deep, drops to the water surface, otherwise, it sinks to the floor
@@ -970,7 +847,7 @@ public class Slave : Unit
                 }
                 else
                 {
-                    doodad.Transform.Local.SetHeight(WorldManager.Instance.GetWorld(doodad.Transform.WorldId).Water.GetWaterSurface(pos, out _));
+                    doodad.Transform.Local.SetHeight(WorldManager.Instance.GetWorld(doodad.Transform.WorldId).GetWaterSurface(pos, out _));
                 }
                 doodad.Transform.Local.Rotate(0, 0, (float)(Rand.NextDouble() * Math.PI * 2f));
                 doodad.InitDoodad();

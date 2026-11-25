@@ -158,8 +158,8 @@ public class NpcManager : Singleton<NpcManager>
                 return npc;
 
             npc.Ai = ai;
-            AIManager.Instance.AddAi(ai);
             npc.Ai.Start();
+            AIManager.Instance.AddAi(ai);
         }
 
         return npc;

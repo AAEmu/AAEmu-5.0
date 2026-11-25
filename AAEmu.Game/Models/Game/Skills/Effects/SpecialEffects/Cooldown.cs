@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 using AAEmu.Game.Models.Game.Char;
 using AAEmu.Game.Models.Game.Skills.Static;
@@ -26,7 +26,8 @@ public class Cooldown : SpecialEffectAction
         // TODO only for server
         if (caster is Character) { Logger.Debug("Special effects: Cooldown cooldownTime {0}, value2 {1}, value3 {2}, value4 {3}", cooldownTime, value2, value3, value4); }
 
+        if (caster is not Unit unit || skill?.Template == null) return;
         var cooldownDuration = caster.ApplySkillModifiers(skill, SkillAttribute.Cooldown, cooldownTime);
-        ((Unit)caster).Cooldowns.AddCooldown(skill.Template.Id, (uint)cooldownDuration);
+        unit.Cooldowns.AddCooldown(skill.Template.Id, (uint)Math.Max(0d, cooldownDuration), skill.Template.CooldownTags);
     }
 }

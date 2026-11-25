@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
@@ -110,6 +110,7 @@ public class ZoneManager : Singleton<ZoneManager>
                         template.Hight = reader.GetFloat("h");
                         template.TargetId = reader.GetUInt32("target_id");
                         template.FactionChatRegionId = reader.GetUInt32("faction_chat_region_id");
+                        template.EnablePhysicsCollisionDamage = reader.GetBoolean("enable_physics_collision_damage", true);
                         template.PirateDesperado = reader.GetBoolean("pirate_desperado", true);
                         template.FishingSeaLootPackId = reader.GetUInt32("fishing_sea_loot_pack_id", 0);
                         template.FishingLandLootPackId = reader.GetUInt32("fishing_land_loot_pack_id", 0);

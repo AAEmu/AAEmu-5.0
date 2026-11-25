@@ -30,7 +30,7 @@ public partial class QuestManager
             // Turning in at a NPC?
             var npc = WorldManager.Instance.GetNpc(npcObjId);
             // Is it a valid NPC?
-            if (npc == null)
+            if (npc == null || npc.Transform.WorldId != owner.Transform.WorldId)
                 return;
 
             //Connection.ActiveChar.Quests.OnReportToNpc(_npcObjId, _questContextId, _selected);
@@ -48,7 +48,7 @@ public partial class QuestManager
             // Turning in at a Doodad?
             var doodad = WorldManager.Instance.GetDoodad(doodadObjId);
             // Does the Doodad exist?
-            if (doodad == null)
+            if (doodad == null || doodad.Transform.WorldId != owner.Transform.WorldId)
                 return;
 
             //Connection.ActiveChar.Quests.OnReportToDoodad(_doodadObjId, _questContextId, _selected);
@@ -67,6 +67,8 @@ public partial class QuestManager
             // owner.Quests.CompleteQuest(questContextId, selected, true);
             if (owner.Quests.ActiveQuests.TryGetValue(questContextId, out var quest))
             {
+                if (!quest.CanReportWithoutTarget())
+                    return;
                 quest.SelectedRewardIndex = selected;
                 quest.Step = QuestComponentKind.Reward;
             }
@@ -112,12 +114,13 @@ public partial class QuestManager
     /// <param name="sourcePlayer"></param>
     /// <param name="targetPlayer">Used for TeamShare, otherwise should be same as sourcePlayer</param>
     /// <param name="doodadTemplateId"></param>
-    public void DoDoodadInteractionEvents(ICharacter sourcePlayer, ICharacter targetPlayer, uint doodadTemplateId)
+    public void DoDoodadInteractionEvents(ICharacter sourcePlayer, ICharacter targetPlayer, uint doodadTemplateId, WorldInteractionType interaction)
     {
         // Trigger the interaction event
         targetPlayer?.Events?.OnInteraction(sourcePlayer, new OnInteractionArgs
         {
             DoodadId = doodadTemplateId,
+            Interaction = interaction,
             SourcePlayer = sourcePlayer
         });
     }

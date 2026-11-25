@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Numerics;
 
 using AAEmu.Game.Models.Game.AI.v2.Framework;
+using AAEmu.Game.Models.Game.World;
 using AAEmu.Game.Utils;
 
 using Microsoft.Extensions.ObjectPool;
@@ -27,6 +28,25 @@ public class AiPathHandler(NpcAi aiOwner)
     public Queue<AiPathPoint> AiPathPointsRemaining { get; set; } = new();
 
     public bool AiPathLooping { get; set; } = true; // Needs to be set to true to trigger initial loading into queue
+    private bool _repeatDesignerPath;
+
+    public void SetDesignerPath(ZoneDesignerPath path, Vector3 anchor, int pointNo)
+    {
+        ClearPath();
+        UsesDesignerPath = true;
+        AiPathSpeed = path.Speed > 0f ? path.Speed : 1f;
+        AiPathLooping = path.Loops;
+        _repeatDesignerPath = path.Loops;
+        foreach (var position in path.LaidAt(anchor, pointNo))
+        {
+            var point = new AiPathPoint { Position = position };
+            AiPathPointsRemaining.Enqueue(point);
+            if (path.Loops)
+                AiPathPoints.Add(point);
+        }
+    }
+
+    public bool UsesDesignerPath { get; private set; }
     /// <summary>
     /// Speed multiplier when moving on the Path
     /// </summary>
@@ -52,7 +72,7 @@ public class AiPathHandler(NpcAi aiOwner)
         // Queue empty? refill!
         if (AiPathPointsRemaining.Count <= 0 && AiPathPoints.Count > 0 && AiPathLooping)
         {
-            AiPathLooping = false;
+            AiPathLooping = _repeatDesignerPath;
             foreach (var aiPathPoint in AiPathPoints)
             {
                 AiPathPointsRemaining.Enqueue(aiPathPoint);
@@ -104,9 +124,9 @@ public class AiPathHandler(NpcAi aiOwner)
         // We know where to go? Then go that direction
         if (TargetPosition != Vector3.Zero)
         {
-            var moveSpeed = Owner.GetRealMovementSpeed(AiPathSpeed);
+            var moveSpeed = Owner.GetRealMovementSpeed(UsesDesignerPath ? AiPathSpeed * Owner.Owner.BaseMoveSpeed : AiPathSpeed);
             // var moveFlags = Owner.GetRealMovementFlags(moveSpeed);
-            moveSpeed *= (delta.Milliseconds / 1000.0);
+            moveSpeed *= delta.TotalSeconds;
             Owner.Owner.MoveTowards(TargetPosition, (float)moveSpeed, AiPathActorFlags);
             // Owner.Owner.MoveTowards(TargetPosition, AiPathSpeed * Owner.Owner.BaseMoveSpeed * (delta.Milliseconds / 1000.0f), AiPathStanceFlags);
 
@@ -119,12 +139,12 @@ public class AiPathHandler(NpcAi aiOwner)
 
     public bool HasUnhandledPathMovementData()
     {
-        return AiPathPointsRemaining.Count > 0 || AiPathLooping || TargetPosition != Vector3.Zero;
+        return HasPathMovementData();
     }
 
     public bool HasPathMovementData()
     {
-        return AiPathPointsRemaining.Count > 0 || (AiPathLooping && AiPathPoints.Count > 0);
+        return TargetPosition != Vector3.Zero || AiPathPointsRemaining.Count > 0 || (AiPathLooping && AiPathPoints.Count > 0);
     }
 
     /// <summary>
@@ -138,5 +158,9 @@ public class AiPathHandler(NpcAi aiOwner)
         AiPathPoints.Clear();
         AiPathPointsRemaining.Clear();
         TargetPosition = Vector3.Zero;
+        if (UsesDesignerPath)
+            AiPathSpeed = 1f;
+        UsesDesignerPath = false;
+        _repeatDesignerPath = false;
     }
 }

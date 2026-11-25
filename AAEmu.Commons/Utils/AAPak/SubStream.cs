@@ -13,8 +13,9 @@ public class SubStream : Stream
     private readonly long length;
     private long position;
     private readonly long baseOffset;
+    private readonly bool leaveOpen;
 
-    public SubStream(Stream baseStream, long offset, long length)
+    public SubStream(Stream baseStream, long offset, long length, bool leaveOpen = true)
     {
         if (baseStream == null) throw new ArgumentNullException(nameof(baseStream));
         if (!baseStream.CanRead) throw new ArgumentException("can't read base stream", nameof(baseStream));
@@ -23,6 +24,7 @@ public class SubStream : Stream
         this.baseStream = baseStream;
         this.baseOffset = offset;
         this.length = length;
+        this.leaveOpen = leaveOpen;
 
         if (baseStream.CanSeek)
         {
@@ -111,18 +113,9 @@ public class SubStream : Stream
 
     protected override void Dispose(bool disposing)
     {
+        var stream = System.Threading.Interlocked.Exchange(ref baseStream, null);
+        if (disposing && !leaveOpen) stream?.Dispose();
         base.Dispose(disposing);
-        /*
-        if (disposing)
-        {
-            if (baseStream != null)
-            {
-                try { baseStream.Dispose(); }
-                catch { }
-                baseStream = null;
-            }
-        }
-        */
     }
 
     public override void Write(byte[] buffer, int offset, int count)

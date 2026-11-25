@@ -23,6 +23,7 @@ public class ItemContainer
     protected static Logger Logger { get; } = LogManager.GetCurrentClassLogger();
 
     private int _containerSize;
+    private readonly object _consumeLock = new();
     private int _freeSlotCount;
     private ICharacter _owner;
     private uint _ownerId;
@@ -651,6 +652,46 @@ public class ItemContainer
     /// <param name="preferredItem">If not null, use this Item as primary source for consume</param>
     /// <returns>The amount of items that was actually consumed, 0 when failed or not found</returns>
     public int ConsumeItem(ItemTaskType taskType, uint templateId, int amountToConsume, Item preferredItem)
+    {
+        lock (_consumeLock)
+            return ConsumeItemCore(taskType, templateId, amountToConsume, preferredItem);
+    }
+
+    // The selected option and the skill may have separate prices. Validate the whole
+    // payment before publishing inventory updates or advancing the doodad.
+    internal bool TryPayItemChange(uint itemId, int count, List<SkillReagent> reagents, bool firstOnly, bool consume)
+    {
+        lock (_consumeLock)
+        {
+            if (count <= 0 || !GetAllItemsByTemplate(itemId, -1, out _, out var available) || available < count)
+                return false;
+
+            var costs = new Dictionary<uint, int> { [itemId] = count };
+            var foundReagent = false;
+            foreach (var reagent in reagents)
+            {
+                var total = (long)costs.GetValueOrDefault(reagent.ItemId) + reagent.Amount;
+                if (reagent.Amount <= 0 || !GetAllItemsByTemplate(reagent.ItemId, -1, out _, out available) || available < total)
+                {
+                    if (!firstOnly)
+                        return false;
+                    continue;
+                }
+                costs[reagent.ItemId] = (int)total;
+                foundReagent = true;
+                if (firstOnly)
+                    break;
+            }
+            if (reagents.Count > 0 && !foundReagent)
+                return false;
+            if (consume)
+                foreach (var cost in costs)
+                    ConsumeItemCore(ItemTaskType.DoodadItemChanger, cost.Key, cost.Value, null);
+            return true;
+        }
+    }
+
+    private int ConsumeItemCore(ItemTaskType taskType, uint templateId, int amountToConsume, Item preferredItem)
     {
         if (!GetAllItemsByTemplate(templateId, -1, out var foundItems, out _))
         {

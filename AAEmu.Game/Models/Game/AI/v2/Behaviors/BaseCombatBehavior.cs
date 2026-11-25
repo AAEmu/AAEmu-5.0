@@ -12,6 +12,7 @@ using AAEmu.Game.Models.Game.AI.v2.Framework;
 using AAEmu.Game.Models.Game.AI.v2.Params;
 using AAEmu.Game.Models.Game.AI.v2.Params.Almighty;
 using AAEmu.Game.Models.Game.Char;
+using AAEmu.Game.Models.Game.NPChar;
 using AAEmu.Game.Models.Game.Skills;
 using AAEmu.Game.Models.Game.Skills.SkillControllers;
 using AAEmu.Game.Models.Game.Units;
@@ -51,6 +52,7 @@ public abstract class BaseCombatBehavior : Behavior
 
     // Internal state
     internal bool _strafeDuringDelay;
+    private bool _waitingForRoute;
     internal DateTime _combatStartTime;
     internal Queue<AiSkill> _skillQueue = new();
     internal string _pipeName;
@@ -62,6 +64,20 @@ public abstract class BaseCombatBehavior : Behavior
     {
         _combatStartTime = DateTime.UtcNow;
         _delayEnd = DateTime.MinValue;
+    }
+
+    private bool UsesThreeDimensionalCombatDistance => Ai.Owner.CanFly || Ai.Owner.IsUnderWater;
+
+    private float GetCombatDistance(BaseUnit target) => Ai.Owner.GetDistanceTo(target, UsesThreeDimensionalCombatDistance);
+
+    private float GetCombatDistance(Vector3 from, Vector3 to)
+    {
+        if (UsesThreeDimensionalCombatDistance)
+            return Vector3.Distance(from, to);
+
+        var dx = from.X - to.X;
+        var dy = from.Y - to.Y;
+        return MathF.Sqrt(dx * dx + dy * dy);
     }
 
     /// <summary>
@@ -78,7 +94,7 @@ public abstract class BaseCombatBehavior : Behavior
         var currentPosition = Ai.Owner.Transform.Local.ClonePosition();
         var targetPosition = target.Transform.Local.ClonePosition();
         var (speed, moveFlags) = CalculateMovementParameters(delta);
-        var distanceToTarget = Ai.Owner.GetDistanceTo(target, true);
+        var distanceToTarget = GetCombatDistance(target);
 
         // Ensure the distance to the target is not less than 4 units before moving
         if (distanceToTarget < 1.5f)
@@ -140,12 +156,44 @@ public abstract class BaseCombatBehavior : Behavior
     {
         var speed = Ai.GetRealMovementSpeed(Ai.Owner.BaseMoveSpeed);
         var flags = Ai.GetRealMovementFlags(speed);
-        speed *= delta.Milliseconds / 1000.0;
+        speed *= delta.TotalSeconds;
         return ((float)speed, flags);
     }
 
     private void HandleMovement(Vector3 currentPosition, Vector3 targetPosition, float speed, byte moveFlags, float range, float distanceToTarget)
     {
+        if (distanceToTarget > range)
+        {
+            var step = Ai.NextRouteStep(NpcRouteKind.Chase, Ai.Owner.CurrentTarget?.ObjId ?? 0, targetPosition, out var waypoint);
+            if (step == NpcRouteStep.Direct)
+            {
+                _waitingForRoute = false;
+                Ai.Owner.MoveTowards(targetPosition, speed, moveFlags, range);
+                return;
+            }
+            if (step == NpcRouteStep.Waypoint)
+            {
+                _waitingForRoute = false;
+                var targetId = Ai.Owner.CurrentTarget?.ObjId ?? 0;
+                var result = Ai.Owner.MoveTowards(waypoint, speed, moveFlags,
+                    AppConfiguration.Instance.World?.Pathing?.WaypointReachTolerance ?? 0.9f);
+                if (result == MoveResult.Stuck)
+                    Ai.ReportRouteStuck(NpcRouteKind.Chase, targetId);
+                return;
+            }
+            if (step != NpcRouteStep.Legacy)
+            {
+                if (!_waitingForRoute)
+                {
+                    Logger.Debug("NPC chase route: npc={0}:{1}, result={2}, from={3}, target={4}, targetPosition={5}",
+                        Ai.Owner.ObjId, Ai.Owner.TemplateId, step, currentPosition, Ai.Owner.CurrentTarget?.ObjId ?? 0, targetPosition);
+                    Ai.Owner.StopMovement();
+                }
+                _waitingForRoute = true;
+                return;
+            }
+        }
+        _waitingForRoute = false;
         if (CanUseNavigationPathing())
         {
             HandleGeoDataMovement(currentPosition, targetPosition, speed, moveFlags, range, distanceToTarget);
@@ -196,7 +244,7 @@ public abstract class BaseCombatBehavior : Behavior
             var pathEmpty = Ai.PathNode.FoundPath == null || Ai.PathNode.FoundPath.Count == 0;
             var targetChanged = Ai.PathNode.LastTargetObjId != (Ai.Owner.CurrentTarget?.ObjId ?? 0);
             var targetMoved = !targetChanged
-                              && Vector3.Distance(Ai.PathNode.LastTargetPosAtRepath, targetPosition) > repathDist;
+                              && GetCombatDistance(Ai.PathNode.LastTargetPosAtRepath, targetPosition) > repathDist;
             var cooldownReady = (DateTime.UtcNow - Ai.PathNode.LastRepathTime).TotalMilliseconds >= repathCooldownMs;
 
             // PATHFINDING v2 fix: do NOT repath when the NPC is already in attack range.
@@ -268,9 +316,9 @@ public abstract class BaseCombatBehavior : Behavior
             var nextWp = Ai.PathNode.FoundPath.Peek();
             if (!nextWp.Equals(Vector3.Zero))
             {
-                var dNpcTgt = Vector3.Distance(npcWorldPos, tgtWorldPos);
-                var dWpTgt = Vector3.Distance(nextWp, tgtWorldPos);
-                var dNpcWp = Vector3.Distance(npcWorldPos, nextWp);
+                var dNpcTgt = GetCombatDistance(npcWorldPos, tgtWorldPos);
+                var dWpTgt = GetCombatDistance(nextWp, tgtWorldPos);
+                var dNpcWp = GetCombatDistance(npcWorldPos, nextWp);
                 if (dWpTgt > dNpcTgt + detourThreshold && dNpcWp > detourThreshold)
                 {
                     Ai.PathNode.FoundPath.Clear();
@@ -284,7 +332,7 @@ public abstract class BaseCombatBehavior : Behavior
             if (Ai.PathNode.FoundPath != null && Ai.PathNode.FoundPath.Count > 0 && !Ai.PathNode.FoundPath.Peek().Equals(Vector3.Zero))
             {
                 var nextPathPoint = Ai.PathNode.FoundPath.Peek();
-                var distanceToWaypoint = MathUtil.CalculateDistance(Ai.Owner.Transform.World.Position, nextPathPoint, true);
+                var distanceToWaypoint = GetCombatDistance(Ai.Owner.Transform.World.Position, nextPathPoint);
 
                 // Waypoint dequeue uses dedicated tolerance, not attack range.
                 if (pathingEnabled && distanceToWaypoint <= waypointTol)
@@ -303,7 +351,7 @@ public abstract class BaseCombatBehavior : Behavior
                     {
                         // Path consumed entirely. Use real target distance + attack range
                         // for the final approach.
-                        distanceToTarget = Ai.Owner.GetDistanceTo(Ai.Owner.CurrentTarget, true);
+                        distanceToTarget = GetCombatDistance(Ai.Owner.CurrentTarget);
                         if (distanceToTarget > range)
                             Ai.Owner.MoveTowards(targetPosition, (float)speed, moveFlags, range);
                         else
@@ -553,10 +601,13 @@ public abstract class BaseCombatBehavior : Behavior
         switch (_pipeName)
         {
             case "phase_dragon_ground" when _phaseType == 1:
-                var groundHeight = WorldManager.Instance.GetHeight(Ai.Owner.Transform.ZoneId,
-                    Ai.Owner.Transform.Local.Position.X,
-                    Ai.Owner.Transform.Local.Position.Y);
-                Ai.Owner.Transform.Local.SetHeight(groundHeight);
+                var position = Ai.Owner.Transform.Local.Position;
+                if (NpcGroundResolver.TryResolve(Ai.Owner.ParentWorld, position, position.Z,
+                        Ai.Owner.Ai?.HeightState.AnchorKind ?? NpcHeightAnchorKind.Unknown, out var surface))
+                {
+                    Ai.Owner.Transform.Local.SetHeight(surface.Height);
+                    Ai.Owner.ApplyResolvedMovementHeight(surface);
+                }
                 break;
 
             case "phase_dragon_fly_hovering" when _phaseType == 2:
@@ -578,7 +629,7 @@ public abstract class BaseCombatBehavior : Behavior
         if (!ValidateSkillQueueParameters(skillLists, aiParams))
             return false;
 
-        var targetDist = Ai.Owner.GetDistanceTo(Ai.Owner.CurrentTarget);
+        var targetDist = GetCombatDistance(Ai.Owner.CurrentTarget);
 
         if (skillLists.Count == 0)
             return TryUseBaseSkill();

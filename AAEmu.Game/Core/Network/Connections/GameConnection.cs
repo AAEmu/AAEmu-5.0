@@ -42,7 +42,7 @@ public class GameConnection
     public byte LastCount { get; set; }
     public Task LeaveTask { get; set; }
     public CancellationTokenSource CancelTokenSource { get; set; }
-    public DateTime LastPing { get; set; }
+    public DateTime LastPing { get; set; } = DateTime.UtcNow;
 
     public GameConnection(ISession session)
     {

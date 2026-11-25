@@ -394,10 +394,13 @@ public class Simulation : Patrol
 
             // TODO: Implement proper use for Transform.World.AddDistanceToFront)
             var (newX, newY, newZ) = PositionAndRotation.AddDistanceToFront(travelDist, targetDist, npc.Transform.Local.Position, target);
-            var simHeightState = npc.Ai?.HeightState;
-            if (simHeightState == null || !simHeightState.IsInitialized || simHeightState.AnchorKind == NpcHeightAnchorKind.Terrain)
-                newZ = npc.GetReferenceHeight(newX, newY, newZ, npc.Transform.ZoneId);
-            npc.Transform.Local.SetPosition(newX, newY, newZ);
+            if (!npc.TryResolveMovementSurface(new Vector3(newX, newY, newZ), oldPosition.Z, out var surface))
+            {
+                npc.StopMovement();
+                return;
+            }
+            npc.Transform.Local.SetPosition(newX, newY, surface.Height);
+            npc.ApplyResolvedMovementHeight(surface);
 
             var angle = MathUtil.CalculateAngleFrom(npc.Transform.Local.Position, target);
             var (velX, velY) = MathUtil.AddDistanceToFront(4000, 0, 0, (float)angle.DegToRad());

@@ -1,6 +1,5 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
-using System.Linq;
 
 using AAEmu.Commons.Network;
 using AAEmu.Commons.Utils;
@@ -9,6 +8,7 @@ using AAEmu.Game.Core.Managers.World;
 using AAEmu.Game.Core.Packets;
 using AAEmu.Game.Core.Packets.G2C;
 using AAEmu.Game.Models.Game.Char;
+using AAEmu.Game.Models.Game.Formulas;
 using AAEmu.Game.Models.Game.Skills.Buffs;
 using AAEmu.Game.Models.Game.Skills.Effects;
 using AAEmu.Game.Models.Game.Skills.Utils;
@@ -41,6 +41,9 @@ public class BuffTemplate
     public uint DamageAbsorptionTypeId { get; set; }
     public int DamageAbsorptionPerHit { get; set; }
     public int AuraRadius { get; set; }
+    public int AuraMaxCount { get; set; }
+    public int TickAreaMaxCount { get; set; }
+    internal bool HasAura => AuraRadius > 0 && AuraSlaveBuffId > 0;
     public int ManaShieldRatio { get; set; }
     public bool FrameHold { get; set; }
     public bool Ragdoll { get; set; }
@@ -258,9 +261,6 @@ public class BuffTemplate
         CastAction castObj, EffectSource source, SkillObject skillObject, DateTime time,
         CompressedGamePackets packetBuilder = null)
     {
-        if (BuffId > 0 && target.Buffs.CheckBuff(BuffId))
-            return;
-
         if (RequireBuffId > 0 && !target.Buffs.CheckBuff(RequireBuffId))
             return; //TODO send error?
 
@@ -298,18 +298,23 @@ public class BuffTemplate
         target.Buffs.AddBuff(new Buff(target, caster, casterObj, this, source?.Skill, time) { AbLevel = abLevel });
     }
 
-    public void Start(BaseUnit caster, BaseUnit owner, Buff buff)
+    internal void ApplyBonuses(BaseUnit owner, Buff buff)
     {
+        foreach (var template in Bonuses)
+            owner.RemoveBonus(buff.Index, template.Attribute);
         foreach (var template in Bonuses)
         {
             var bonus = new Bonus();
             bonus.Template = template;
-            bonus.Value = (int)Math.Round(template.Value + (template.LinearLevelBonus * (buff.AbLevel / 100f)));
+            bonus.Value = (int)Math.Round((template.Value + template.LinearLevelBonus * (buff.AbLevel / 100f)) * Math.Max(1, buff.Stack));
             owner.AddBonus(buff.Index, bonus);
         }
 
-        if (buff.Charge == 0)
-            buff.Charge = Rand.Next(InitMinCharge, InitMaxCharge);
+    }
+
+    public void Start(BaseUnit caster, BaseUnit owner, Buff buff)
+    {
+        ApplyBonuses(owner, buff);
 
         if (!buff.Passive)
             owner.BroadcastPacket(new SCBuffCreatedPacket(buff), true);
@@ -333,108 +338,107 @@ public class BuffTemplate
                 RadarManager.Instance.RegisterForPublicTransport(character, TransferTelescopeRange);
             if (TelescopeRange > 0)
                 RadarManager.Instance.RegisterForShips(character, TelescopeRange);
-            if (character.Buffs.CheckBuff((uint)BuffConstants.Dash))
+            if (Tick > 0)
             {
-                var template = new ManaRegenTemplate(character, buff.Template.Tick, buff.Template.TickLevelManaCost, character.Level);
-                ManaRegenManager.Instance.Register(character, template);
+                buff.TickManaPayment = Math.Max(0, TickManaCost);
+                if (TickLevelManaCost > 0)
+                {
+                    var formula = FormulaManager.Instance.GetFormula((uint)UnitFormulaKind.LevelMana);
+                    buff.TickManaPayment += formula.Evaluate(new Dictionary<string, double> { ["ab_level"] = character.Level }) * TickLevelManaCost;
+                }
             }
         }
     }
 
     public void TimeToTimeApply(BaseUnit caster, BaseUnit owner, Buff buff)
     {
+        if (buff.TickManaPayment > 0 && owner is Character character)
+        {
+            if (character.Mp < buff.TickManaPayment)
+            {
+                buff.Exit();
+                return;
+            }
+            character.ReduceCurrentMp(null, (int)buff.TickManaPayment);
+        }
         if (TickAreaRadius > 0)
         {
             DoAreaTick(caster, owner, buff);
             return;
         }
-        var mates = MateManager.Instance.GetActiveMates(owner.ObjId);
-        foreach (var tickEff in TickEffects)
+        foreach (var row in TickEffects)
         {
-            if (caster is Character { IsRiding: true })
-            {
-                if (mates != null)
-                {
-                    foreach (var mate in mates)
-                    {
-                        if (tickEff.TargetBuffTagId > 0 &&
-                            !mate.Buffs.CheckBuffs(SkillManager.Instance.GetBuffsByTagId(tickEff.TargetBuffTagId)))
-                            return;
-                        if (tickEff.TargetNoBuffTagId > 0 &&
-                            mate.Buffs.CheckBuffs(SkillManager.Instance.GetBuffsByTagId(tickEff.TargetNoBuffTagId)))
-                            return;
-                    }
-                }
-            }
-            else
-            {
-                if (tickEff.TargetBuffTagId > 0 && !owner.Buffs.CheckBuffs(SkillManager.Instance.GetBuffsByTagId(tickEff.TargetBuffTagId)))
-                    return;
-                if (tickEff.TargetNoBuffTagId > 0 && owner.Buffs.CheckBuffs(SkillManager.Instance.GetBuffsByTagId(tickEff.TargetNoBuffTagId)))
-                    return;
-            }
-            var eff = SkillManager.Instance.GetEffectTemplate(tickEff.EffectId);
-            if (eff == null)
-            {
-                return;
-            }
-            var targetObj = new SkillCastUnitTarget(owner.ObjId);
-            var skillObj = new SkillObject(); // TODO ?
-            eff.Apply(caster, buff.SkillCaster, owner, targetObj, new CastBuff(buff), new EffectSource(this), skillObj, DateTime.UtcNow);
+            var effect = SkillManager.Instance.GetEffectTemplate(row.EffectId);
+            if (effect != null)
+                ApplyTick(row, effect, caster, owner, buff);
         }
     }
 
     public void DoAreaTick(BaseUnit caster, BaseUnit owner, Buff buff)
     {
-        var units = WorldManager.GetAround<Unit>(owner, TickAreaRadius);
-
         owner ??= caster;
+        if (caster is not Unit source || owner == null)
+            return;
+        var around = WorldManager.GetAround<Unit>(owner, TickAreaRadius);
+        if (!TickAreaExcludeSource && owner is Unit holder && !around.Contains(holder))
+            around.Add(holder);
 
-        var ownerUnit = owner as Unit;
-        if (TickAreaExcludeSource && ownerUnit != null)
-            units.Remove(ownerUnit);
-        else if (ownerUnit != null && !units.Contains(owner))
-            units.Add(ownerUnit);
-
-        units = SkillTargetingUtil.FilterWithRelation((SkillTargetRelation)TickAreaRelationId, (Unit)caster, units).ToList();
-
-        var source = caster;
-        //if (TickAreaUseOriginSource)
-        //source = (Unit)owner;
-        var skillObj = new SkillObject(); // TODO ?
-
-        // Create a copy of the units collection for safe iteration
-        var unitsCopy = units.ToList();
-        //lock (units)
+        var targets = new List<Unit>();
+        var relation = (SkillTargetRelation)TickAreaRelationId;
+        // Keep the existing party, raid and pet membership rules used by area skills.
+        foreach (var unit in SkillTargetingUtil.FilterWithRelation(relation, source, around))
         {
-            foreach (var tickEff in TickEffects)
-            {
-                var eff = SkillManager.Instance.GetEffectTemplate(tickEff.EffectId);
-
-                foreach (var trg in unitsCopy)
-                //foreach (var trg in units)
-                {
-                    if (tickEff.TargetBuffTagId > 0 &&
-                        !trg.Buffs.CheckBuffs(SkillManager.Instance.GetBuffsByTagId(tickEff.TargetBuffTagId)))
-                        continue;
-                    if (tickEff.TargetNoBuffTagId > 0 &&
-                        trg.Buffs.CheckBuffs(SkillManager.Instance.GetBuffsByTagId(tickEff.TargetNoBuffTagId)))
-                        continue;
-
-                    var targetObj = new SkillCastUnitTarget(trg.ObjId);
-                    eff.Apply(source, buff.SkillCaster, trg, targetObj, new CastBuff(buff), new EffectSource(this), skillObj, DateTime.UtcNow);
-                }
-            }
+            if (unit.InstanceId != owner.InstanceId || unit == owner && TickAreaExcludeSource ||
+                owner.GetDistanceTo(unit) > TickAreaRadius)
+                continue;
+            if (unit != owner && (!InTickCone(owner, unit, TickAreaAngle) || !InTickCone(owner, unit, TickAreaFrontAngle)))
+                continue;
+            targets.Add(unit);
         }
+        if (TickAreaMaxCount > 0 && targets.Count > TickAreaMaxCount)
+        {
+            targets.Sort((a, b) =>
+            {
+                var distance = owner.GetDistanceTo(a).CompareTo(owner.GetDistanceTo(b));
+                return distance != 0 ? distance : a.ObjId.CompareTo(b.ObjId);
+            });
+            targets.RemoveRange(TickAreaMaxCount, targets.Count - TickAreaMaxCount);
+        }
+
+        foreach (var row in TickEffects)
+        {
+            var effect = SkillManager.Instance.GetEffectTemplate(row.EffectId);
+            if (effect == null)
+                continue;
+            foreach (var target in targets)
+                ApplyTick(row, effect, caster, target, buff);
+        }
+    }
+
+    private static bool InTickCone(BaseUnit owner, Unit unit, int degrees) =>
+        degrees <= 0 || degrees >= 360 || AAEmu.Game.Utils.MathUtil.IsFront(owner, unit, degrees / 180d);
+
+    private void ApplyTick(TickEffect row, EffectTemplate effect, BaseUnit caster, BaseUnit target, Buff buff)
+    {
+        if (row.TargetBuffTagId > 0 && !target.Buffs.CheckBuffTag(row.TargetBuffTagId) ||
+            row.TargetNoBuffTagId > 0 && target.Buffs.CheckBuffTag(row.TargetNoBuffTagId))
+            return;
+        effect.Apply(caster, buff.SkillCaster, target, new SkillCastUnitTarget(target.ObjId), new CastBuff(buff),
+            new EffectSource(this) { ProcOrigin = buff.Skill?.FromItemProc == true ? buff.Skill : null }, new SkillObject(), DateTime.UtcNow);
     }
 
     public void Dispel(BaseUnit caster, BaseUnit owner, Buff buff, bool replaced = false)
     {
         foreach (var template in Bonuses)
             owner.RemoveBonus(buff.Index, template.Attribute);
-        var requiringBuffs = owner.Buffs.GetBuffsRequiring(buff.Template.Id);
-        foreach (var requiringBuff in requiringBuffs.ToList())
-            requiringBuff.Exit();
+        if (!owner.Buffs.CheckBuff(buff.Template.Id))
+        {
+            foreach (var requiringBuff in owner.Buffs.GetBuffsRequiring(buff.Template.Id))
+            {
+                requiringBuff.Events.RequiredBuffLost(requiringBuff, EventArgs.Empty);
+                requiringBuff.Exit();
+            }
+        }
 
         if (!buff.Passive && !replaced)
             owner.BroadcastPacket(new SCBuffRemovedPacket(owner.ObjId, buff.Index), true);

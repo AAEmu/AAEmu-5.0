@@ -69,6 +69,8 @@ public class FollowPathBehavior : BaseCombatBehavior
     private void EnablePathFollowing()
     {
         Ai.Owner.IsInPatrol = true;
+        if (Ai.PathHandler.UsesDesignerPath)
+            return;
         Ai.Owner.Simulation.MoveToPathEnabled = true;
         Ai.Owner.Simulation.GoToPath(Ai.Owner, true);
     }

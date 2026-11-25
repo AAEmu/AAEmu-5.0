@@ -39,9 +39,9 @@ public class SCSkillCooldownResetPacket : GamePacket
         stream.Write(_skillId); // skillId
         stream.Write(_tagId); // tagId
         stream.Write(_gcd); // gcd - Trigger GCD
-        stream.Write(_gcd); // rstc
-        stream.Write(_gcd); // rtsc
-        stream.Write(_gcd); // rtstc
+        stream.Write(_rstc); // rstc
+        stream.Write(_rtsc); // rtsc
+        stream.Write(_rtstc); // rtstc
 
         return stream;
     }

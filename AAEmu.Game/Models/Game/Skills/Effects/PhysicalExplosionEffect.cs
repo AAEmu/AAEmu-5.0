@@ -1,6 +1,8 @@
-﻿using System;
+using System;
 
 using AAEmu.Game.Core.Packets;
+using AAEmu.Game.Physics.Hulls;
+using AAEmu.Game.Core.Managers.World;
 using AAEmu.Game.Models.Game.Skills.Templates;
 using AAEmu.Game.Models.Game.Units;
 
@@ -18,6 +20,9 @@ public class PhysicalExplosionEffect : EffectTemplate
         CastAction castObj, EffectSource source, SkillObject skillObject, DateTime time,
         CompressedGamePackets packetBuilder = null)
     {
-        Logger.Trace("PhysicalExplosionEffect");
+        if (target == null || WorldManager.Instance.GetWorld(target.Transform.WorldId) is not { Physics: { } physics } world)
+            return;
+        var centre = target.Transform.World.Position;
+        physics.Explode(new HullExplosion((int)world.Id, target.ObjId, centre.X, centre.Y, centre.Z, Radius, HoleSize, Pressure));
     }
 }

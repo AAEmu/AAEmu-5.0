@@ -52,6 +52,7 @@ public class PlotNode
             return;
         }
 
+        targetInfo.InheritCombatHits();
         var stopwatch = Stopwatch.StartNew();
         byte flag = 2;
 

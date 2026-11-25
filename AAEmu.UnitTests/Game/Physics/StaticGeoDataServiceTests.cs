@@ -6,7 +6,7 @@ using AAEmu.Game.Core.Managers.World;
 using AAEmu.Game.Models.Game.World;
 using AAEmu.Game.Physics;
 
-using Jitter2.LinearMath;
+using AAEmu.Geometry;
 
 using Xunit;
 
@@ -29,17 +29,17 @@ public class StaticGeoDataServiceTests
 
     private sealed class FakeEntry : IStaticGeometryEntry
     {
-        private readonly List<JTriangle> _triangles;
+        private readonly List<CollisionTriangle> _triangles;
 
-        public FakeEntry(JBoundingBox aabb, List<JTriangle> triangles)
+        public FakeEntry(GeometryBounds aabb, List<CollisionTriangle> triangles)
         {
             WorldAabb = aabb;
             _triangles = triangles;
         }
 
-        public JBoundingBox WorldAabb { get; }
+        public GeometryBounds WorldAabb { get; }
 
-        public List<JTriangle> GetTransformedTriangles() => _triangles;
+        public List<CollisionTriangle> GetTransformedTriangles() => _triangles;
     }
 
     // -----------------------------------------------------------------------
@@ -114,19 +114,19 @@ public class StaticGeoDataServiceTests
         var jMinZ = worldY - radius;
         var jMaxZ = worldY + radius;
 
-        var aabb = new JBoundingBox(
-            new JVector(jMinX, jY - 0.1f, jMinZ),
-            new JVector(jMaxX, jY + 0.1f, jMaxZ));
+        var aabb = new GeometryBounds(
+            new Vector3(jMinX, jY - 0.1f, jMinZ),
+            new Vector3(jMaxX, jY + 0.1f, jMaxZ));
 
         // Flat triangles at top face (Y = jY + 0.1f)
-        var p0 = new JVector(jMinX, jY + 0.1f, jMinZ);
-        var p1 = new JVector(jMaxX, jY + 0.1f, jMinZ);
-        var p2 = new JVector(jMaxX, jY + 0.1f, jMaxZ);
-        var p3 = new JVector(jMinX, jY + 0.1f, jMaxZ);
+        var p0 = new Vector3(jMinX, jY + 0.1f, jMinZ);
+        var p1 = new Vector3(jMaxX, jY + 0.1f, jMinZ);
+        var p2 = new Vector3(jMaxX, jY + 0.1f, jMaxZ);
+        var p3 = new Vector3(jMinX, jY + 0.1f, jMaxZ);
 
         return new FakeEntry(aabb, [
-            new JTriangle(p0, p1, p2),
-            new JTriangle(p0, p2, p3)
+            new CollisionTriangle(p0, p1, p2),
+            new CollisionTriangle(p0, p2, p3)
         ]);
     }
 

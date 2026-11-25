@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 
 using AAEmu.Commons.Utils;
@@ -384,6 +384,60 @@ public class FamilyManager : Singleton<FamilyManager>
         family.SendPacket(new SCFamilyOwnerChangedPacket(family.Id, previousOwnerMember.Id, memberId));
         family.SendPacket(new SCFamilyDescPacket(family));
     }
+
+    internal bool AddQuestExperience(Character source, int amount)
+    {
+        if (source.Family == 0 || amount <= 0 || GetFamily(source.Family) is not { } family) return false;
+        lock (family)
+        {
+            if (family.GetMember(source) == null) return false;
+            var next = (int)Math.Min(int.MaxValue, (long)family.Exp + amount);
+            if (next == family.Exp) return false;
+            using var connection = MySQL.CreateConnection();
+            using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE families SET exp=@next WHERE id=@id AND exp=@old";
+            command.Parameters.AddWithValue("@id", family.Id);
+            command.Parameters.AddWithValue("@old", family.Exp);
+            command.Parameters.AddWithValue("@next", next);
+            if (command.ExecuteNonQuery() != 1) return false;
+            family.Exp = next;
+            family.SendPacket(new SCFamilyExpChangeNotifyPacket(family.Id, source.Id, family.Level, next));
+        }
+        return true;
+    }
+
+    public bool TryLevelUp(Character steward, int level)
+    {
+        if (steward.Family == 0 || !FamilyGameData.FamilyLevels.TryGetValue(level, out var target))
+            return false;
+        var family = GetFamily(steward.Family);
+        if (family == null) return false;
+
+        lock (family)
+        {
+            if (!CanLevelUp(family, family.GetMember(steward)?.Role, target)) return false;
+            using var connection = MySQL.CreateConnection();
+            using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE families SET level=@next WHERE id=@id AND level=@previous AND exp>=@required";
+            command.Parameters.AddWithValue("@next", level);
+            command.Parameters.AddWithValue("@id", family.Id);
+            command.Parameters.AddWithValue("@previous", family.Level);
+            command.Parameters.AddWithValue("@required", target.Exp);
+            if (command.ExecuteNonQuery() != 1) return false;
+            family.Level = level;
+        }
+
+        foreach (var character in WorldManager.Instance.GetAllCharacters())
+        {
+            if (character.Family != family.Id) continue;
+            character.ApplyFamilyEffects();
+            character.SendPacket(new SCFamilyDescPacket(family));
+        }
+        return true;
+    }
+
+    internal static bool CanLevelUp(Family family, byte? role, FamilyLevel target) =>
+        role == 1 && target.Level == family.Level + 1 && family.Exp >= target.Exp;
 
     /// <summary>
     /// Get Family by Id

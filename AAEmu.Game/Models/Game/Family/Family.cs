@@ -139,6 +139,11 @@ public class Family : PacketMarshaler
 
     public void Save(MySqlConnection connection, MySqlTransaction transaction)
     {
+        lock (this) SaveLocked(connection, transaction);
+    }
+
+    private void SaveLocked(MySqlConnection connection, MySqlTransaction transaction)
+    {
         using (var command = connection.CreateCommand())
         {
             command.Connection = connection;

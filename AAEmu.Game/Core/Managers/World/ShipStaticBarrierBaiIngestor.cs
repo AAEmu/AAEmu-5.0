@@ -13,7 +13,7 @@ namespace AAEmu.Game.Core.Managers.World;
 
 /// <summary>
 /// Lazily converts coastal/near-sea <see cref="AreasMissionReader"/> polygons into <see cref="ShipStaticBarrier"/> entries.
-/// Constants live in this file (no extra config). Runs only when <see cref="WorldConfig.GeoDataMode"/> is on.
+/// Client area polygons are loaded independently of the legacy navigation database.
 /// </summary>
 internal static class ShipStaticBarrierBaiIngestor
 {
@@ -76,8 +76,6 @@ internal static class ShipStaticBarrierBaiIngestor
 
     public static void EnsureCell(InstanceWorld world, int cellX, int cellY)
     {
-        if (!AppConfiguration.Instance.World.GeoDataMode)
-            return;
         if (world.ShipStaticBarriers is null)
             return;
 
@@ -91,12 +89,18 @@ internal static class ShipStaticBarrierBaiIngestor
                 return;
         }
 
-        var cell = world.Template.GetCell(cellX, cellY);
-        if (cell is null)
-            return;
-
-        // Verify/load outside barrier lock (can trigger disk I/O).
-        cell.VerifyCellLoaded();
+        // A cell may span several authored zones. Only publish it once every required block is ready.
+        var loaders = new HashSet<BaseBaiLoader>();
+        var ready = true;
+        for (var y = 0; y < WorldManager.SECTORS_PER_CELL; y++)
+        for (var x = 0; x < WorldManager.SECTORS_PER_CELL; x++)
+        {
+            var point = new Vector3(cellX * WorldManager.CELL_SIZE + x * WorldManager.REGION_SIZE,
+                cellY * WorldManager.CELL_SIZE + y * WorldManager.REGION_SIZE, 0);
+            if (!world.Template.TryGetAreaMission(point, out var loader)) ready = false;
+            else if (loader != null) loaders.Add(loader);
+        }
+        if (!ready) return;
 
         lock (world.ShipStaticBarriersMutationLock)
         {
@@ -108,23 +112,13 @@ internal static class ShipStaticBarrierBaiIngestor
                 return;
 
             var layers = Defaults.Layers;
-            var seenLoaders = new HashSet<BaseBaiLoader>(ReferenceEqualityComparer.Instance);
-
-            for (var py = 0; py < 4; py++)
+            foreach (var loader in loaders)
             {
-                for (var px = 0; px < 4; px++)
+                foreach (var reader in loader.AreasMissionReaders)
                 {
-                    var loader = cell.BaiLoader[px, py];
-                    if (loader is null || !seenLoaders.Add(loader))
-                        continue;
-
-                    foreach (var reader in loader.AreasMissionReaders)
-                    {
-                        if (world.ShipStaticBarriers.Barriers.Count >= Defaults.MaxTotalBarriers)
-                            return;
-
-                        TryAddMissionReaderLayers(world, reader, layers);
-                    }
+                    if (world.ShipStaticBarriers.Barriers.Count >= Defaults.MaxTotalBarriers) return;
+                    if (reader.ZoneId != 0 && !world.ShipBarrierBaiIngestedZones.Add(reader.ZoneId)) continue;
+                    TryAddMissionReaderLayers(world, reader, layers);
                 }
             }
         }

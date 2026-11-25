@@ -10,6 +10,7 @@ public class ClientSource
     public ClientSourceType SourceType { get; set; }
     public string PathName { get; set; } // Directory Name or game_pak File Name
     public AAPak GamePak { get; set; }
+    private Dictionary<string, AAPakFileInfo> _pakEntries;
 
     public bool Open()
     {
@@ -19,8 +20,12 @@ public class ClientSource
                 return true;
             case ClientSourceType.GamePak:
                 GamePak = new AAPak(PathName);
-                // GamePak.GenerateFolderList();
-                return GamePak.isOpen;
+                if (!GamePak.isOpen) return false;
+                var entries = new Dictionary<string, AAPakFileInfo>(GamePak.files.Count, StringComparer.Ordinal);
+                foreach (var file in GamePak.files)
+                    entries.TryAdd(file.name, file);
+                Volatile.Write(ref _pakEntries, entries);
+                return true;
             default:
                 return false;
         }
@@ -30,6 +35,7 @@ public class ClientSource
     {
         if ((SourceType == ClientSourceType.GamePak) && (GamePak != null))
         {
+            Volatile.Write(ref _pakEntries, null);
             GamePak.ClosePak();
         }
     }
@@ -49,7 +55,7 @@ public class ClientSource
                     return File.Exists(fn);
                 }
             case ClientSourceType.GamePak:
-                return GamePak.FileExists(fileName);
+                return Volatile.Read(ref _pakEntries)?.ContainsKey(AAPak.ToPakSlashes(fileName)) == true;
             default:
                 return false;
         }
@@ -131,7 +137,8 @@ public class ClientSource
                     return fStream;
                 }
             case ClientSourceType.GamePak:
-                return GamePak.ExportFileAsStreamCloned(fileName);
+                return Volatile.Read(ref _pakEntries) is { } entries && entries.TryGetValue(AAPak.ToPakSlashes(fileName), out var file)
+                    ? GamePak.ExportFileAsStreamCloned(file) : new MemoryStream();
             default:
                 return null;
         }

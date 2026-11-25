@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Numerics;
 
 using AAEmu.Game.Core.Managers.World;
@@ -6,7 +6,7 @@ using AAEmu.Game.Models.CryEngine;
 using AAEmu.Game.Models.CryEngine.Objects;
 using AAEmu.Game.Models.Game.World;
 using AAEmu.Game.Utils;
-using Jitter2.LinearMath;
+using AAEmu.Geometry;
 
 using NLog;
 
@@ -17,88 +17,11 @@ namespace AAEmu.Game.Physics;
 /// </summary>
 internal interface IStaticGeometryEntry
 {
-    JBoundingBox WorldAabb { get; }
-    List<JTriangle> GetTransformedTriangles();
+    GeometryBounds WorldAabb { get; }
+    List<CollisionTriangle> GetTransformedTriangles();
 }
 
-/// <summary>
-/// Represents a single static brush instance in world space.
-/// Triangles are lazily loaded from the CGF model on first raycast.
-/// </summary>
-internal sealed class StaticBrushEntry : IStaticGeometryEntry
-{
-    private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
-    public required ObjectDataType1Brush Brush { get; init; }
-    public required string ModelPath { get; init; }
-    public required string MaterialPath { get; init; }
-    public required JBoundingBox WorldAabb { get; init; }
-    public required JVector CellOffset { get; init; }
-    public required int SourceCellX { get; init; }
-    public required int SourceCellY { get; init; }
-    public required int MinGridCellX { get; init; }
-    public required int MaxGridCellX { get; init; }
-    public required int MinGridCellY { get; init; }
-    public required int MaxGridCellY { get; init; }
-
-    // Lazy-loaded transformed triangles for exact raycasting.
-    private List<JTriangle> _transformedTriangles;
-    private readonly object _meshLock = new();
-
-    /// <summary>
-    /// Gets or builds the transformed triangles for this brush instance.
-    /// </summary>
-    public List<JTriangle> GetTransformedTriangles()
-    {
-        if (_transformedTriangles != null)
-            return _transformedTriangles;
-
-        lock (_meshLock)
-        {
-            if (_transformedTriangles != null)
-                return _transformedTriangles;
-
-            try
-            {
-                var localTriangles = CryEngineModelHelper.MakeModel(ModelPath, MaterialPath);
-                if (localTriangles == null || localTriangles.Count == 0)
-                {
-                    _transformedTriangles = [];
-                    return _transformedTriangles;
-                }
-
-                // Build transform matrix from brush data.
-                // This mirrors PhysicsManager.AddBrushObject transform logic.
-                var m3X3 = new JMatrix(
-                    Brush.Matrix3X4.M11, Brush.Matrix3X4.M31, Brush.Matrix3X4.M21,
-                    Brush.Matrix3X4.M13, Brush.Matrix3X4.M33, Brush.Matrix3X4.M23,
-                    Brush.Matrix3X4.M12, Brush.Matrix3X4.M32, Brush.Matrix3X4.M22);
-
-                var translation = CellOffset + new JVector(
-                    Brush.Matrix3X4.M14,
-                    Brush.Matrix3X4.M34,
-                    Brush.Matrix3X4.M24);
-
-                var transformed = new List<JTriangle>(localTriangles.Count);
-                foreach (var tri in localTriangles)
-                {
-                    var v0 = JVector.Transform(tri.V0, m3X3) + translation;
-                    var v1 = JVector.Transform(tri.V1, m3X3) + translation;
-                    var v2 = JVector.Transform(tri.V2, m3X3) + translation;
-                    transformed.Add(new JTriangle(v0, v1, v2));
-                }
-
-                _transformedTriangles = transformed;
-            }
-            catch (Exception ex)
-            {
-                Logger.Warn(ex, "Failed to load transformed triangles for brush {0} (model: {1})", Brush.Name, ModelPath);
-                _transformedTriangles = [];
-            }
-
-            return _transformedTriangles;
-        }
-    }
-}
+internal readonly record struct CollisionTriangle(Vector3 V0, Vector3 V1, Vector3 V2);
 
 /// <summary>
 /// Represents a single static voxel object in world space.
@@ -109,14 +32,14 @@ internal sealed class StaticVoxelEntry : IStaticGeometryEntry
     private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
 
     public required ObjectDataType6Voxel Voxel { get; init; }
-    public required JMatrix M3X3 { get; init; }
-    public required JVector Translation { get; init; }
-    public required JBoundingBox WorldAabb { get; init; }
+    public required Matrix4x4 M3X3 { get; init; }
+    public required Vector3 Translation { get; init; }
+    public required GeometryBounds WorldAabb { get; init; }
 
-    private List<JTriangle> _triangles;
+    private List<CollisionTriangle> _triangles;
     private readonly object _meshLock = new();
 
-    public List<JTriangle> GetTransformedTriangles()
+    public List<CollisionTriangle> GetTransformedTriangles()
     {
         if (_triangles != null)
             return _triangles;
@@ -137,7 +60,7 @@ internal sealed class StaticVoxelEntry : IStaticGeometryEntry
                 }
 
                 var triCount = indices.Count / 3;
-                var built = new List<JTriangle>(triCount);
+                var built = new List<CollisionTriangle>(triCount);
                 for (var i = 0; i + 2 < indices.Count; i += 3)
                 {
                     var i1 = indices[i];
@@ -146,14 +69,14 @@ internal sealed class StaticVoxelEntry : IStaticGeometryEntry
                     if (i1 < 0 || i1 >= verts.Count || i2 < 0 || i2 >= verts.Count || i3 < 0 || i3 >= verts.Count)
                         continue;
 
-                    var localJ1 = new JVector(verts[i1].X, verts[i1].Z, verts[i1].Y);
-                    var localJ2 = new JVector(verts[i2].X, verts[i2].Z, verts[i2].Y);
-                    var localJ3 = new JVector(verts[i3].X, verts[i3].Z, verts[i3].Y);
+                    var localJ1 = new Vector3(verts[i1].X, verts[i1].Z, verts[i1].Y);
+                    var localJ2 = new Vector3(verts[i2].X, verts[i2].Z, verts[i2].Y);
+                    var localJ3 = new Vector3(verts[i3].X, verts[i3].Z, verts[i3].Y);
 
-                    var v0 = JVector.Transform(localJ1, M3X3) + Translation;
-                    var v1 = JVector.Transform(localJ2, M3X3) + Translation;
-                    var v2 = JVector.Transform(localJ3, M3X3) + Translation;
-                    built.Add(new JTriangle(v0, v1, v2));
+                    var v0 = Vector3.Transform(localJ1, M3X3) + Translation;
+                    var v1 = Vector3.Transform(localJ2, M3X3) + Translation;
+                    var v2 = Vector3.Transform(localJ3, M3X3) + Translation;
+                    built.Add(new CollisionTriangle(v0, v1, v2));
                 }
 
                 _triangles = built;
@@ -183,13 +106,15 @@ public sealed class WorldStaticGeometryIndex
     private const float InvCellSize = 1f / CellSize;
 
     private readonly Dictionary<(int CellX, int CellY), List<IStaticGeometryEntry>> _grid = new();
-    private readonly Dictionary<(int CellX, int CellY), List<StaticBrushEntry>> _entriesBySourceCell = new();
+    internal Func<float, float, StaticCollision> GeometryAt { get; set; }
+    internal uint[,] ZoneKeyByRegions { get; set; }
     private readonly object _gridLock = new();
 
     /// <summary>
     /// Diagnostic: total brushes registered across the world.
     /// </summary>
-    public int TotalBrushCount { get; private set; }
+    internal Func<int> ResidentBrushCount { get; set; }
+    public int TotalBrushCount => ResidentBrushCount?.Invoke() ?? 0;
 
     /// <summary>
     /// Diagnostic: total voxel objects registered across the world.
@@ -203,11 +128,14 @@ public sealed class WorldStaticGeometryIndex
     {
         var cx = (int)(x * InvCellSize);
         var cy = (int)(y * InvCellSize);
+        var zone = GeometryAt?.Invoke(x, y);
+        var meshCount = zone?.CountOverlappingBoxes(new Vector3(cx * CellSize, cy * CellSize, float.MinValue),
+            new Vector3((cx + 1) * CellSize, (cy + 1) * CellSize, float.MaxValue)) ?? 0;
         lock (_gridLock)
         {
             if (_grid.TryGetValue((cx, cy), out var list))
-                return list.Count;
-            return 0;
+                return meshCount + list.Count;
+            return meshCount;
         }
     }
 
@@ -233,8 +161,8 @@ public sealed class WorldStaticGeometryIndex
                 for (var i = 0; i < list.Count; i++)
                 {
                     var aabb = list[i].WorldAabb;
-                    envMin = JVector.Min(envMin, aabb.Min);
-                    envMax = JVector.Max(envMax, aabb.Max);
+                    envMin = Vector3.Min(envMin, aabb.Min);
+                    envMax = Vector3.Max(envMax, aabb.Max);
                     if (x >= aabb.Min.X && x <= aabb.Max.X && y >= aabb.Min.Z && y <= aabb.Max.Z)
                     {
                         xyHitCount++;
@@ -287,106 +215,6 @@ public sealed class WorldStaticGeometryIndex
     }
 
     /// <summary>
-    /// Registers a brush object into the spatial index.
-    /// The world AABB is derived from StartPos/EndPos of the brush data.
-    /// </summary>
-    public void AddBrush(WorldCell cell, ObjectDataType1Brush brush, string modelPath, string materialPath)
-    {
-        if (brush == null)
-            return;
-
-        var cellOffset = cell.GetCellWorldOffset().ToJVector();
-
-        var m3X3 = new JMatrix(
-            brush.Matrix3X4.M11, brush.Matrix3X4.M31, brush.Matrix3X4.M21,
-            brush.Matrix3X4.M13, brush.Matrix3X4.M33, brush.Matrix3X4.M23,
-            brush.Matrix3X4.M12, brush.Matrix3X4.M32, brush.Matrix3X4.M22);
-
-        var translation = cellOffset + new JVector(
-            brush.Matrix3X4.M14,
-            brush.Matrix3X4.M34,
-            brush.Matrix3X4.M24);
-
-        // Derive local bounds from StartPos/EndPos brush extents (Jitter Y↔Z swap applied).
-        var localMin = new JVector(brush.StartPos.X, brush.StartPos.Z, brush.StartPos.Y);
-        var localMax = new JVector(brush.EndPos.X, brush.EndPos.Z, brush.EndPos.Y);
-
-        // Ensure min <= max after coordinate swap.
-        var swappedMin = JVector.Min(localMin, localMax);
-        var swappedMax = JVector.Max(localMin, localMax);
-
-        // Transform 8 corners of local AABB to world space.
-        var corners = new JVector[8];
-        corners[0] = JVector.Transform(new JVector(swappedMin.X, swappedMin.Y, swappedMin.Z), m3X3) + translation;
-        corners[1] = JVector.Transform(new JVector(swappedMin.X, swappedMin.Y, swappedMax.Z), m3X3) + translation;
-        corners[2] = JVector.Transform(new JVector(swappedMin.X, swappedMax.Y, swappedMin.Z), m3X3) + translation;
-        corners[3] = JVector.Transform(new JVector(swappedMin.X, swappedMax.Y, swappedMax.Z), m3X3) + translation;
-        corners[4] = JVector.Transform(new JVector(swappedMax.X, swappedMin.Y, swappedMin.Z), m3X3) + translation;
-        corners[5] = JVector.Transform(new JVector(swappedMax.X, swappedMin.Y, swappedMax.Z), m3X3) + translation;
-        corners[6] = JVector.Transform(new JVector(swappedMax.X, swappedMax.Y, swappedMin.Z), m3X3) + translation;
-        corners[7] = JVector.Transform(new JVector(swappedMax.X, swappedMax.Y, swappedMax.Z), m3X3) + translation;
-
-        var worldMin = corners[0];
-        var worldMax = corners[0];
-        for (var i = 1; i < 8; i++)
-        {
-            worldMin = JVector.Min(worldMin, corners[i]);
-            worldMax = JVector.Max(worldMax, corners[i]);
-        }
-
-        var worldAabb = new JBoundingBox(worldMin, worldMax);
-        var minCellX = (int)(worldMin.X * InvCellSize);
-        var maxCellX = (int)(worldMax.X * InvCellSize);
-        var minCellY = (int)(worldMin.Z * InvCellSize);
-        var maxCellY = (int)(worldMax.Z * InvCellSize);
-
-        var entry = new StaticBrushEntry
-        {
-            Brush = brush,
-            ModelPath = modelPath ?? string.Empty,
-            MaterialPath = materialPath ?? string.Empty,
-            WorldAabb = worldAabb,
-            CellOffset = cellOffset,
-            SourceCellX = cell.CellX,
-            SourceCellY = cell.CellY,
-            MinGridCellX = minCellX,
-            MaxGridCellX = maxCellX,
-            MinGridCellY = minCellY,
-            MaxGridCellY = maxCellY
-        };
-
-        lock (_gridLock)
-        {
-            var sourceKey = (cell.CellX, cell.CellY);
-            if (!_entriesBySourceCell.TryGetValue(sourceKey, out var sourceEntries))
-            {
-                sourceEntries = [];
-                _entriesBySourceCell[sourceKey] = sourceEntries;
-            }
-            sourceEntries.Add(entry);
-
-            for (var cy = minCellY; cy <= maxCellY; cy++)
-            {
-                for (var cx = minCellX; cx <= maxCellX; cx++)
-                {
-                    var key = (cx, cy);
-                    if (!_grid.TryGetValue(key, out var list))
-                    {
-                        list = [];
-                        _grid[key] = list;
-                    }
-
-                    lock (list)
-                    {
-                        list.Add(entry);
-                    }
-                }
-            }
-            TotalBrushCount++;
-        }
-    }
-
-    /// <summary>
     /// Registers a voxel terrain object into the spatial index.
     /// Triangles are built lazily from VoxelMeshReader on first raycast.
     /// </summary>
@@ -396,33 +224,36 @@ public sealed class WorldStaticGeometryIndex
         var verts = voxel.MeshReader.Vertices;
         if (verts.Count == 0) return;
 
-        var cellOffset = cell.GetCellWorldOffset().ToJVector();
+        var offset = cell.GetCellWorldOffset();
+        var cellOffset = new Vector3(offset.X, offset.Z, offset.Y);
 
-        var m3X3 = new JMatrix(
-            voxel.Matrix3X4.M11, voxel.Matrix3X4.M31, voxel.Matrix3X4.M21,
-            voxel.Matrix3X4.M13, voxel.Matrix3X4.M33, voxel.Matrix3X4.M23,
-            voxel.Matrix3X4.M12, voxel.Matrix3X4.M32, voxel.Matrix3X4.M22);
+        var m = voxel.Matrix3X4;
+        var m3X3 = new Matrix4x4(
+            m.M11, m.M31, m.M21, 0,
+            m.M13, m.M33, m.M23, 0,
+            m.M12, m.M32, m.M22, 0,
+            0, 0, 0, 1);
 
-        var translation = cellOffset + new JVector(
+        var translation = cellOffset + new Vector3(
             voxel.Matrix3X4.M14,
             voxel.Matrix3X4.M34,
             voxel.Matrix3X4.M24);
 
-        var worldMin = new JVector(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
-        var worldMax = new JVector(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+        var worldMin = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+        var worldMax = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
         var anyVert = false;
         for (var i = 0; i < verts.Count; i++)
         {
-            var local = new JVector(verts[i].X, verts[i].Z, verts[i].Y);
-            var world = JVector.Transform(local, m3X3) + translation;
-            worldMin = JVector.Min(worldMin, world);
-            worldMax = JVector.Max(worldMax, world);
+            var local = new Vector3(verts[i].X, verts[i].Z, verts[i].Y);
+            var world = Vector3.Transform(local, m3X3) + translation;
+            worldMin = Vector3.Min(worldMin, world);
+            worldMax = Vector3.Max(worldMax, world);
             anyVert = true;
         }
 
         if (!anyVert) return;
 
-        var worldAabb = new JBoundingBox(worldMin, worldMax);
+        var worldAabb = new GeometryBounds(worldMin, worldMax);
         var entry = new StaticVoxelEntry
         {
             Voxel = voxel,
@@ -460,58 +291,20 @@ public sealed class WorldStaticGeometryIndex
     }
 
     /// <summary>
-    /// Removes all indexed brush entries that originated from the given world cell.
-    /// </summary>
-    public void RemoveCell(WorldCell cell)
-    {
-        if (cell == null)
-            return;
-
-        lock (_gridLock)
-        {
-            var sourceKey = (cell.CellX, cell.CellY);
-            if (!_entriesBySourceCell.TryGetValue(sourceKey, out var sourceEntries) || sourceEntries.Count == 0)
-                return;
-
-            _entriesBySourceCell.Remove(sourceKey);
-
-            for (var entryIndex = 0; entryIndex < sourceEntries.Count; entryIndex++)
-            {
-                var entry = sourceEntries[entryIndex];
-                for (var cy = entry.MinGridCellY; cy <= entry.MaxGridCellY; cy++)
-                {
-                    for (var cx = entry.MinGridCellX; cx <= entry.MaxGridCellX; cx++)
-                    {
-                        var key = (cx, cy);
-                        if (!_grid.TryGetValue(key, out var list))
-                            continue;
-
-                        lock (list)
-                        {
-                            for (var i = list.Count - 1; i >= 0; i--)
-                            {
-                                if (ReferenceEquals(list[i], entry))
-                                    list.RemoveAt(i);
-                            }
-
-                            if (list.Count == 0)
-                                _grid.Remove(key);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// <summary>
     /// Casts a vertical ray downward from (x, y, zStart) against all indexed geometry.
     /// Returns the highest intersection Z that is &lt;= zStart.
     /// </summary>
-    public bool TryRaycastDown(float x, float y, float zStart, out float hitZ)
+    public bool TryRaycastDown(float x, float y, float zStart, out float hitZ) =>
+        TryRaycastDown(x, y, zStart, float.NegativeInfinity, out hitZ);
+
+    internal bool TryRaycastDown(float x, float y, float zStart, float minimumZ, out float hitZ)
     {
         hitZ = 0f;
-        var origin = new JVector(x, zStart, y);
-        var direction = -JVector.UnitY;
+        var zone = GeometryAt?.Invoke(x, y);
+        var meshHit = zone != null && zone.TryFloor(x, y, zStart, MathF.Max(minimumZ, -16384f), out hitZ);
+        if (!meshHit) hitZ = 0;
+        var origin = new Vector3(x, zStart, y);
+        var direction = -Vector3.UnitY;
 
         var cx = (int)(x * InvCellSize);
         var cy = (int)(y * InvCellSize);
@@ -522,14 +315,14 @@ public sealed class WorldStaticGeometryIndex
         lock (_gridLock)
         {
             if (!_grid.TryGetValue((cx, cy), out entries) || entries.Count == 0)
-                return false;
+                return meshHit;
 
             System.Threading.Monitor.Enter(entries);
             entriesLockTaken = true;
         }
 
-        var closestLambda = float.PositiveInfinity;
-        var found = false;
+        var closestLambda = meshHit ? zStart - hitZ : float.PositiveInfinity;
+        var found = meshHit;
         var traceTimer = Logger.IsDebugEnabled ? Stopwatch.StartNew() : null;
         var meshesBuilt = 0;
         var trianglesTested = 0;
@@ -546,7 +339,7 @@ public sealed class WorldStaticGeometryIndex
                     continue;
                 }
 
-                if (zStart < entry.WorldAabb.Min.Y)
+                if (zStart < entry.WorldAabb.Min.Y || minimumZ > entry.WorldAabb.Max.Y)
                     continue;
 
                 var triangles = entry.GetTransformedTriangles();
@@ -558,10 +351,18 @@ public sealed class WorldStaticGeometryIndex
                 foreach (var tri in triangles)
                 {
                     trianglesTested++;
-                    if (RayIntersectsTriangle(origin, direction, tri.V0, tri.V1, tri.V2, out var lambda))
+                    if (RayIntersectsTriangle(origin, direction, tri.V0, tri.V1, tri.V2, out var lambda) &&
+                        lambda <= zStart - minimumZ)
                     {
                         if (lambda < closestLambda)
                         {
+                            if (float.IsFinite(minimumZ))
+                            {
+                                var normal = Vector3.Cross(tri.V1 - tri.V0, tri.V2 - tri.V0);
+                                const float minUp = StaticCollision.FloorMinUpNormal;
+                                if (normal.Y * normal.Y < minUp * minUp * normal.LengthSquared())
+                                    continue;
+                            }
                             closestLambda = lambda;
                             hitZ = origin.Y - lambda;
                             found = true;
@@ -596,8 +397,17 @@ public sealed class WorldStaticGeometryIndex
         ArgumentNullException.ThrowIfNull(hitHeights);
 
         hitHeights.Clear();
-        var origin = new JVector(x, zStart, y);
-        var direction = -JVector.UnitY;
+        if (maxHits < 1) return false;
+        var zone = GeometryAt?.Invoke(x, y);
+        var above = zStart;
+        while (hitHeights.Count < maxHits && zone != null && zone.TryFloor(x, y, above, -16384f, out var floor))
+        {
+            hitHeights.Add(floor);
+            above = floor - 0.05f;
+        }
+
+        var origin = new Vector3(x, zStart, y);
+        var direction = -Vector3.UnitY;
 
         var cx = (int)(x * InvCellSize);
         var cy = (int)(y * InvCellSize);
@@ -608,7 +418,7 @@ public sealed class WorldStaticGeometryIndex
         lock (_gridLock)
         {
             if (!_grid.TryGetValue((cx, cy), out entries) || entries.Count == 0)
-                return false;
+                return hitHeights.Count != 0;
 
             System.Threading.Monitor.Enter(entries);
             entriesLockTaken = true;
@@ -706,58 +516,74 @@ public sealed class WorldStaticGeometryIndex
 
         var traceStart = start with { Z = start.Z + ProbeLift };
         var traceEnd = end with { Z = end.Z + ProbeLift };
-
-        var traceOrigin = traceStart.ToJVector();
-        var traceDelta = traceEnd.ToJVector() - traceOrigin;
+        var traceOrigin = new Vector3(traceStart.X, traceStart.Z, traceStart.Y);
+        var traceDelta = new Vector3(traceEnd.X, traceEnd.Z, traceEnd.Y) - traceOrigin;
         var maxDistance = traceDelta.Length();
-        if (maxDistance <= 0.05f)
+        if (!float.IsFinite(maxDistance) || maxDistance <= 0.05f)
             return false;
 
-        var traceDirection = JVector.Normalize(traceDelta);
+        var zones = ZoneKeyByRegions;
+        if (zones != null && GeometryAt != null)
+        {
+            var cells = new SegmentRegions(start, end, zones.GetLength(0), zones.GetLength(1));
+            uint previous = 0;
+            while (cells.MoveNext())
+            {
+                var (x, y) = cells.Current;
+                var key = zones[x, y];
+                if (key != 0 && key != previous &&
+                    IsMeshWall(GeometryAt(x * WorldManager.REGION_SIZE, y * WorldManager.REGION_SIZE), traceStart, traceEnd))
+                    return true;
+                previous = key;
+            }
+        }
+
+        var traceDirection = Vector3.Normalize(traceDelta);
         var minAllowedHeight = MathF.Min(traceStart.Z, traceEnd.Z) - verticalTolerance;
         var maxAllowedHeight = MathF.Max(traceStart.Z, traceEnd.Z) + verticalTolerance;
 
-        var roughArea = new JBoundingBox(
-            new JVector(
+        var roughArea = new GeometryBounds(
+            new Vector3(
                 MathF.Min(traceStart.X, traceEnd.X) - HorizontalMargin,
                 minAllowedHeight,
                 MathF.Min(traceStart.Y, traceEnd.Y) - HorizontalMargin),
-            new JVector(
+            new Vector3(
                 MathF.Max(traceStart.X, traceEnd.X) + HorizontalMargin,
                 maxAllowedHeight,
                 MathF.Max(traceStart.Y, traceEnd.Y) + HorizontalMargin));
 
-        var nearbyEntries = new HashSet<IStaticGeometryEntry>();
+        HashSet<IStaticGeometryEntry> nearbyEntries = null;
 
         lock (_gridLock)
         {
+            if (_grid.Count == 0) return false;
             var minCellX = (int)(roughArea.Min.X * InvCellSize);
             var maxCellX = (int)(roughArea.Max.X * InvCellSize);
             var minCellY = (int)(roughArea.Min.Z * InvCellSize);
             var maxCellY = (int)(roughArea.Max.Z * InvCellSize);
 
-            for (var cy = minCellY; cy <= maxCellY; cy++)
+            var width = (double)maxCellX - minCellX + 1;
+            var height = (double)maxCellY - minCellY + 1;
+            if (width * height > _grid.Count || maxCellX == int.MaxValue || maxCellY == int.MaxValue)
             {
-                for (var cx = minCellX; cx <= maxCellX; cx++)
+                foreach (var (cell, entries) in _grid)
                 {
-                    if (!_grid.TryGetValue((cx, cy), out var list) || list.Count == 0)
-                        continue;
-
-                    lock (list)
-                    {
-                        for (var i = 0; i < list.Count; i++)
-                        {
-                            nearbyEntries.Add(list[i]);
-                        }
-                    }
+                    if (cell.CellX >= minCellX && cell.CellX <= maxCellX && cell.CellY >= minCellY && cell.CellY <= maxCellY)
+                        (nearbyEntries ??= []).UnionWith(entries);
                 }
             }
+            else
+                for (var cy = minCellY; cy <= maxCellY; cy++)
+                for (var cx = minCellX; cx <= maxCellX; cx++)
+                    if (_grid.TryGetValue((cx, cy), out var entries))
+                        (nearbyEntries ??= []).UnionWith(entries);
         }
 
+        if (nearbyEntries == null) return false;
         foreach (var entry in nearbyEntries)
         {
             var worldAabb = entry.WorldAabb;
-            if (!JBoundingBoxIntersects2D(roughArea, worldAabb))
+            if (!BoundsIntersect2D(roughArea, worldAabb))
                 continue;
 
             if (worldAabb.Max.Y < minAllowedHeight || worldAabb.Min.Y > maxAllowedHeight)
@@ -781,12 +607,12 @@ public sealed class WorldStaticGeometryIndex
 
                 var edge1 = tri.V1 - tri.V0;
                 var edge2 = tri.V2 - tri.V0;
-                JVector.Cross(edge1, edge2, out var normal);
+                var normal = Vector3.Cross(edge1, edge2);
                 var normalLengthSquared = normal.LengthSquared();
                 if (normalLengthSquared <= 1e-6f)
                     continue;
 
-                normal = JVector.Normalize(normal);
+                normal = Vector3.Normalize(normal);
                 if (!IsWallLikeSurface(normal))
                     continue;
 
@@ -804,34 +630,37 @@ public sealed class WorldStaticGeometryIndex
     /// <summary>
     /// Moller–Trumbore ray-triangle intersection using Jitter vectors.
     /// </summary>
-    private static bool RayIntersectsTriangle(JVector origin, JVector direction, JVector v0, JVector v1, JVector v2, out float t)
+    private static bool RayIntersectsTriangle(Vector3 origin, Vector3 direction, Vector3 v0, Vector3 v1, Vector3 v2, out float t)
     {
         t = 0f;
         var edge1 = v1 - v0;
         var edge2 = v2 - v0;
-        JVector.Cross(direction, edge2, out var h);
-        var a = JVector.Dot(edge1, h);
+        var h = Vector3.Cross(direction, edge2);
+        var a = Vector3.Dot(edge1, h);
         if (a > -1e-6f && a < 1e-6f)
             return false;
         var f = 1.0f / a;
         var s = origin - v0;
-        var u = f * JVector.Dot(s, h);
+        var u = f * Vector3.Dot(s, h);
         if (u < 0.0f || u > 1.0f)
             return false;
-        JVector.Cross(s, edge1, out var q);
-        var v = f * JVector.Dot(direction, q);
+        var q = Vector3.Cross(s, edge1);
+        var v = f * Vector3.Dot(direction, q);
         if (v < 0.0f || u + v > 1.0f)
             return false;
-        t = f * JVector.Dot(edge2, q);
+        t = f * Vector3.Dot(edge2, q);
         return t > 1e-6f;
     }
 
-    private static bool IsWallLikeSurface(in JVector normal)
+    private static bool IsMeshWall(StaticCollision zone, Vector3 start, Vector3 end) =>
+        zone != null && zone.Raycast(start, end, out _, out _, maxUpNormal: 0.55f);
+
+    private static bool IsWallLikeSurface(in Vector3 normal)
     {
         return MathF.Abs(normal.Y) < 0.55f;
     }
 
-    private static bool JBoundingBoxIntersects2D(in JBoundingBox a, in JBoundingBox b)
+    private static bool BoundsIntersect2D(in GeometryBounds a, in GeometryBounds b)
     {
         return !(a.Max.X < b.Min.X ||
                  a.Min.X > b.Max.X ||
@@ -839,7 +668,7 @@ public sealed class WorldStaticGeometryIndex
                  a.Min.Z > b.Max.Z);
     }
 
-    private static bool TriangleRoughAreaOverlaps(in JBoundingBox roughArea, in JTriangle tri)
+    private static bool TriangleRoughAreaOverlaps(in GeometryBounds roughArea, in CollisionTriangle tri)
     {
         var triMinX = MathF.Min(tri.V0.X, MathF.Min(tri.V1.X, tri.V2.X));
         var triMaxX = MathF.Max(tri.V0.X, MathF.Max(tri.V1.X, tri.V2.X));
@@ -864,7 +693,7 @@ public sealed class WorldStaticGeometryIndex
         lock (_gridLock)
         {
             _grid.Clear();
-            _entriesBySourceCell.Clear();
+            TotalVoxelCount = 0;
         }
     }
 }

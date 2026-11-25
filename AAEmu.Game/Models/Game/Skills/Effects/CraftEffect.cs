@@ -2,6 +2,7 @@
 
 using AAEmu.Game.Core.Managers;
 using AAEmu.Game.Core.Managers.World;
+using AAEmu.Game.Models.Game.DoodadObj;
 using AAEmu.Game.Core.Packets;
 using AAEmu.Game.Core.Packets.G2C;
 using AAEmu.Game.Models.Game.Char;
@@ -154,7 +155,8 @@ public class CraftEffect : EffectTemplate
             //character.Quests.OnInteraction(WorldInteraction, target);
             // инициируем событие
             //Task.Run(() => QuestManager.Instance.DoInteractionEvents((Character)caster, target.TemplateId));
-            QuestManager.Instance.DoDoodadInteractionEvents((Character)caster, (Character)caster, target.TemplateId);
+            if (target is Doodad)
+                QuestManager.Instance.DoDoodadInteractionEvents(character, character, target.TemplateId, WorldInteraction);
         }
     }
 }

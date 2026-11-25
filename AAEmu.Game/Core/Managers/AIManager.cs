@@ -1,8 +1,9 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Linq;
 
 using AAEmu.Commons.Utils;
+using AAEmu.Game.Core.Managers.World;
+using AAEmu.Game.Core.Managers.Bots.Navigation;
 using AAEmu.Game.Models.Game.AI.v2.Framework;
 
 using NLog;
@@ -14,16 +15,17 @@ public class AIManager : Singleton<AIManager>
     private static Logger Logger { get; } = LogManager.GetCurrentClassLogger();
     private bool _initialized = false;
 
-    private List<NpcAi> _npcAis;
-    private object _aiLock;
+    private readonly List<NpcAi> _npcAis = [];
+    private readonly List<NpcAi> _tickAis = [];
+    private readonly object _aiLock = new();
+    private readonly object _tickGate = new();
+    private bool _stopped;
 
     public void Initialize()
     {
         if (_initialized)
             return;
 
-        _npcAis = new List<NpcAi>();
-        _aiLock = new object();
         TickManager.Instance.OnTick.Subscribe(Tick, TimeSpan.FromMilliseconds(100), true);
 
         _initialized = true;
@@ -37,11 +39,30 @@ public class AIManager : Singleton<AIManager>
         }
     }
 
+    public void Stop()
+    {
+        lock (_tickGate)
+        {
+            _stopped = true;
+            NavPlanQueue.StopLive();
+        }
+    }
+
     public void Tick(TimeSpan delta)
     {
-        lock (_aiLock)
+        if (!Monitor.TryEnter(_tickGate))
+            return;
+        try
         {
-            foreach (var npcai in _npcAis.ToList())
+            if (_stopped)
+                return;
+            SpawnManager.Instance.TickNpcZones();
+            lock (_aiLock)
+            {
+                _npcAis.RemoveAll(static ai => ai.Owner == null);
+                _tickAis.AddRange(_npcAis);
+            }
+            foreach (var npcai in _tickAis)
             {
                 try
                 {
@@ -52,6 +73,11 @@ public class AIManager : Singleton<AIManager>
                     Logger.Error(e);
                 }
             }
+        }
+        finally
+        {
+            _tickAis.Clear();
+            Monitor.Exit(_tickGate);
         }
     }
 }

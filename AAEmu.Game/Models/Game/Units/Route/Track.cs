@@ -17,10 +17,11 @@ internal class Track : Patrol
         var move = false;
         if (npc.CurrentTarget != null)
         {
-
+            var startPosition = npc.Transform.Local.Position;
+            var usesGroundSurface = npc.UsesGroundSurface;
             var x = npc.Transform.World.Position.X - npc.CurrentTarget.Transform.World.Position.X;
             var y = npc.Transform.World.Position.Y - npc.CurrentTarget.Transform.World.Position.Y;
-            var z = npc.Transform.World.Position.Z - npc.CurrentTarget.Transform.World.Position.Z;
+            var z = usesGroundSurface ? 0f : npc.Transform.World.Position.Z - npc.CurrentTarget.Transform.World.Position.Z;
             var MaxXYZ = Math.Max(Math.Max(Math.Abs(x), Math.Abs(y)), Math.Abs(z));
             float tempMovingDistance;
 
@@ -66,7 +67,7 @@ internal class Track : Patrol
                 }
                 move = true;
             }
-            if (Math.Abs(z) > distance)
+            if (!usesGroundSurface && Math.Abs(z) > distance)
             {
                 if (Math.Abs(MaxXYZ - Math.Abs(z)) > tolerance)
                 {
@@ -92,6 +93,12 @@ internal class Track : Patrol
                 move = false;
             }
 
+            if (usesGroundSurface && npc.TryResolveMovementSurface(npc.Transform.Local.Position, startPosition.Z, out var surface))
+            {
+                npc.Transform.Local.SetHeight(surface.Height);
+                npc.ApplyResolvedMovementHeight(surface);
+            }
+
             //模拟unit
             //Simulated unit
             var moveType = (UnitMoveType)MoveType.GetType(MoveTypeEnum.Unit);
@@ -100,7 +107,11 @@ internal class Track : Patrol
             //Change NPC coordinates
             moveType.X = npc.Transform.Local.Position.X;
             moveType.Y = npc.Transform.Local.Position.Y;
-            if (npc.TemplateId == 13677 || npc.TemplateId == 13676) // swimming
+            if (usesGroundSurface)
+            {
+                moveType.Z = npc.Transform.World.Position.Z;
+            }
+            else if (npc.TemplateId == 13677 || npc.TemplateId == 13676) // swimming
             {
                 moveType.Z = 98.5993f;
             }

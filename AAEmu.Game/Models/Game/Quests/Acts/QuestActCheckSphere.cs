@@ -1,4 +1,4 @@
-﻿using AAEmu.Game.Core.Managers.World;
+using AAEmu.Game.Core.Managers.World;
 using AAEmu.Game.Models.Game.Quests.Templates;
 using AAEmu.Game.Models.Game.Units;
 
@@ -18,7 +18,7 @@ public class QuestActCheckSphere(QuestComponentTemplate parentComponent) : Quest
 
     public override void FinalizeAction(Quest quest, QuestAct questAct)
     {
-        SphereQuestManager.Instance.RemoveSphereQuestTriggers(quest.Owner.Id, (uint)quest.Id);
+        SphereQuestManager.Instance.RemoveSphereQuestTriggers(quest.Owner.Id, quest.TemplateId);
         quest.Owner.Events.OnEnterSphere -= questAct.OnEnterSphere;
         quest.Owner.Events.OnExitSphere -= questAct.OnExitSphere;
         base.FinalizeAction(quest, questAct);

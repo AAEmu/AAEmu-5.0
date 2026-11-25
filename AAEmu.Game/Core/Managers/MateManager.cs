@@ -18,6 +18,7 @@ using AAEmu.Game.Models.Game.Skills.Buffs;
 using AAEmu.Game.Models.Game.Units;
 using AAEmu.Game.Utils.DB;
 
+using Microsoft.Data.Sqlite;
 using NLog;
 
 namespace AAEmu.Game.Core.Managers;
@@ -29,8 +30,9 @@ public class MateManager : Singleton<MateManager>
 
     private Dictionary<uint, List<uint>> _npcMountSkills;
     //private Dictionary<uint, NpcMountSkills> _npcMountSkills;
-    private Dictionary<uint, MountSkills> _mountSkills;
-    private Dictionary<uint, MountAttachedSkills> _mountAttachedSkills;
+    private Dictionary<uint, uint> _skillByMountSkill;
+    private Dictionary<uint, uint> _defaultMountSkillBySkill;
+    private Dictionary<(uint MountSkillId, AttachPointKind Seat), uint> _riderSkills;
     private Dictionary<uint, List<Mate>> _activeMates; // ownerObjId, Mounts
 
     public List<Mate> GetActiveMates(uint ownerObjId)
@@ -474,68 +476,38 @@ public class MateManager : Singleton<MateManager>
 
     public List<uint> GetMateSkills(uint id)
     {
-        foreach (var skills in _npcMountSkills)
-            if (skills.Key == id)
-                return skills.Value;
-
-        return null;
+        return _npcMountSkills.GetValueOrDefault(id);
     }
 
-    /// <summary>
-    /// Get the associated rider skill for a given mountSkill
-    /// </summary>
-    /// <param name="mateSkill">The skill the mate used</param>
-    /// <param name="attachPoint">The attach point the player is currently on</param>
-    /// <returns></returns>
-    public uint GetMountAttachedSkills(uint mateSkill, AttachPointKind attachPoint)
+    public uint GetMountAttachedSkills(uint skillId, AttachPointKind attachPoint, List<uint> templateMountSkills = null)
     {
-        var id = 0u;
-        var skill = 0u;
-
-        // Find the mountSkillId for this mate's skill
-        foreach (var ms in _mountSkills)
+        if (templateMountSkills != null)
         {
-            if (ms.Value.SkillId != mateSkill)
-                continue;
-            id = ms.Key;
-            break;
+            var templateHasSkill = false;
+            foreach (var mountSkillId in templateMountSkills)
+            {
+                if (!_skillByMountSkill.TryGetValue(mountSkillId, out var mountedSkillId) || mountedSkillId != skillId)
+                    continue;
+                templateHasSkill = true;
+                if (_riderSkills.TryGetValue((mountSkillId, attachPoint), out var riderSkill))
+                    return riderSkill;
+            }
+
+            if (templateHasSkill)
+                return 0;
         }
 
-        // Find the player skill based on the mountSkillId
-        foreach (var mas in _mountAttachedSkills)
-        {
-            if (mas.Value.MountSkillId != id || mas.Value.AttachPointId != attachPoint)
-                continue;
-            skill = mas.Value.SkillId;
-            break;
-        }
-
-        return skill;
+        // Buff-granted mount skills have no permanent entry on the vehicle template.
+        return _riderSkills.GetValueOrDefault((GetMountSkillIdForSkill(skillId), attachPoint));
     }
 
-    /// <summary>
-    /// Gets MountSkillId for use with Slaves
-    /// </summary>
-    /// <param name="slaveSkillId"></param>
-    /// <returns></returns>
-    public uint GetMountSkillIdForSkill(uint slaveSkillId)
-    {
-        foreach (var ms in _mountSkills.Values)
-        {
-            if (ms.SkillId == slaveSkillId)
-                return ms.Id;
-        }
-
-        return 0;
-    }
+    public uint GetMountSkillIdForSkill(uint skillId) => _defaultMountSkillBySkill.GetValueOrDefault(skillId);
 
     public void Load()
     {
         _nameRegex = new Regex(AppConfiguration.Instance.CharacterNameRegex, RegexOptions.Compiled);
         //_npcMountSkills = new Dictionary<uint, NpcMountSkills>();
         _npcMountSkills = new Dictionary<uint, List<uint>>();
-        _mountSkills = new Dictionary<uint, MountSkills>();
-        _mountAttachedSkills = new Dictionary<uint, MountAttachedSkills>();
         _activeMates = new Dictionary<uint, List<Mate>>();
 
         #region SQLite
@@ -569,47 +541,36 @@ public class MateManager : Singleton<MateManager>
             }
         }
 
-        using (var connection = SQLite.CreateConnection())
-        {
-            using (var command = connection.CreateCommand())
-            {
-                command.CommandText = "SELECT * FROM mount_skills";
-                command.Prepare();
-                using (var reader = new SQLiteWrapperReader(command.ExecuteReader()))
-                {
-                    while (reader.Read())
-                    {
-                        var template = new MountSkills();
-                        template.Id = reader.GetUInt32("id");
-                        //template.Name = reader.GetString("name", ""); // there is no such field in the database for version 3.0.3.0
-                        template.SkillId = reader.GetUInt32("skill_id");
-                        _mountSkills.TryAdd(template.Id, template);
-                    }
-                }
-            }
-        }
-
-        using (var connection = SQLite.CreateConnection())
-        {
-            using (var command = connection.CreateCommand())
-            {
-                command.CommandText = "SELECT * FROM mount_attached_skills";
-                command.Prepare();
-                using (var reader = new SQLiteWrapperReader(command.ExecuteReader()))
-                {
-                    while (reader.Read())
-                    {
-                        var template = new MountAttachedSkills();
-                        template.Id = reader.GetUInt32("id");
-                        template.MountSkillId = reader.GetUInt32("mount_skill_id");
-                        template.AttachPointId = (AttachPointKind)reader.GetUInt32("attach_point_id");
-                        template.SkillId = reader.GetUInt32("skill_id");
-                        _mountAttachedSkills.TryAdd(template.Id, template);
-                    }
-                }
-            }
-        }
-
+        using var mountData = SQLite.CreateConnection();
+        LoadMountSkillBindings(mountData);
         #endregion
+    }
+
+    internal void LoadMountSkillBindings(SqliteConnection connection)
+    {
+        _skillByMountSkill = [];
+        _defaultMountSkillBySkill = [];
+        _riderSkills = [];
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT id, skill_id FROM mount_skills ORDER BY id";
+        using (var reader = command.ExecuteReader())
+        {
+            while (reader.Read())
+            {
+                var mountSkillId = (uint)reader.GetInt64(0);
+                var skillId = (uint)reader.GetInt64(1);
+                _skillByMountSkill.Add(mountSkillId, skillId);
+                _defaultMountSkillBySkill.TryAdd(skillId, mountSkillId);
+            }
+        }
+
+        command.CommandText = "SELECT mount_skill_id, attach_point_id, skill_id FROM mount_attached_skills ORDER BY id";
+        using var attached = command.ExecuteReader();
+        while (attached.Read())
+        {
+            var mountSkillId = (uint)attached.GetInt64(0);
+            var seat = (AttachPointKind)attached.GetInt64(1);
+            _riderSkills.TryAdd((mountSkillId, seat), (uint)attached.GetInt64(2));
+        }
     }
 }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using AAEmu.Game.Core.Managers;
 using AAEmu.Game.Core.Packets.G2C;
@@ -28,6 +28,53 @@ public class CharacterAbilities
 
     public IEnumerable<Ability> Values => Abilities.Values;
 
+    private readonly object _specialAbilityLock = new();
+
+    internal static bool IsSpecial(AbilityType type) => type is AbilityType.Predator or AbilityType.Trooper;
+
+    internal byte GetLearnedSpecialAbilityLevel(AbilityType type)
+    {
+        if (!IsSpecial(type) || !Abilities.TryGetValue(type, out var ability))
+            return 0;
+        var experience = ability.Exp;
+        return experience > 0 ? ExperienceManager.Instance.GetLevelFromExp(experience) : (byte)0;
+    }
+
+    internal void SyncRacialAbilityToCharacterLevel()
+    {
+        var type = Owner.Race switch
+        {
+            Race.Warborn => AbilityType.Predator,
+            Race.Dwarf => AbilityType.Trooper,
+            _ => AbilityType.None
+        };
+        if (type == AbilityType.None || !Abilities.TryGetValue(type, out var ability))
+            return;
+        lock (_specialAbilityLock)
+        {
+            if (ability.Exp == 0)
+                return;
+            ability.Exp = Math.Min(Owner.Experience, ExperienceManager.Instance.GetExpForLevel(Owner.Level));
+        }
+        Owner.Buffs.RefreshFormPassives();
+    }
+
+    internal bool TryLearnSpecialAbility(AbilityType type, uint catalyst, int count)
+    {
+        if (!IsSpecial(type) || catalyst == 0 || count != 1 || !Abilities.TryGetValue(type, out var ability))
+            return false;
+        lock (_specialAbilityLock)
+        {
+            var experience = Math.Min(Owner.Experience, ExperienceManager.Instance.GetExpForLevel(Owner.Level));
+            if (ability.Exp > 0 || experience <= 0 || Owner.Inventory?.Bag == null ||
+                Owner.Inventory.Bag.ConsumeItem(ItemTaskType.SkillEffectConsumption, catalyst, count, null) != count)
+                return false;
+            ability.Exp = experience;
+        }
+        Owner.Buffs.RefreshFormPassives();
+        return true;
+    }
+
     public void SetAbility(AbilityType id, byte order)
     {
         Abilities[id].Order = order;
@@ -56,6 +103,8 @@ public class CharacterAbilities
         var newLevel = GetAbilityLevel(type);
         if (newLevel > oldLevel)
         {
+            if (IsSpecial(type))
+                Owner.Buffs.RefreshFormPassives();
             Owner.Events?.OnAbilityLevelUp(Owner, new OnAbilityLevelUpArgs());
             Owner.Achievements?.TrackAbilityLevel(type, newLevel);
         }
@@ -76,7 +125,7 @@ public class CharacterAbilities
     {
         foreach (var (type, ability) in Abilities)
         {
-            if (type is AbilityType.None or AbilityType.General || ability.Exp == experience)
+            if (type is AbilityType.None or AbilityType.General || IsSpecial(type) || ability.Exp == experience)
                 continue;
 
             var delta = experience - ability.Exp;
@@ -87,6 +136,8 @@ public class CharacterAbilities
 
     public void Swap(AbilityType oldAbilityId, AbilityType abilityId)
     {
+        if (IsSpecial(abilityId))
+            return;
         Owner.Skills.Reset(oldAbilityId);
         if (Owner.Ability1 == oldAbilityId)
         {
@@ -118,7 +169,7 @@ public class CharacterAbilities
                 for (var i = 1; i < Abilities.Count; i++)
                 {
                     var id = (AbilityType)i;
-                    if (!c.Contains(Abilities[id].Id))
+                    if (!IsSpecial(id) && !c.Contains(Abilities[id].Id))
                     {
                         Abilities[id].Exp = 42000;
                     }
@@ -160,6 +211,10 @@ public class CharacterAbilities
                         Id = (AbilityType)reader.GetByte("id"),
                         Exp = reader.GetInt32("exp")
                     };
+                    // Formerly the third ordinary school selection seeded Predator with 42000 XP.
+                    // Its learning skill requires level 30 (986000 XP in 5.0).
+                    if (ability.Id == AbilityType.Predator && ability.Exp == 42000)
+                        ability.Exp = 0;
                     if (ability.Id == Owner.Ability1)
                         ability.Order = 0;
                     if (ability.Id == Owner.Ability2)
@@ -192,6 +247,8 @@ public class CharacterAbilities
 
     public byte GetAbilityLevel(AbilityType abilityType)
     {
+        if (IsSpecial(abilityType))
+            return GetLearnedSpecialAbilityLevel(abilityType);
         return Abilities.TryGetValue(abilityType, out var ability) ? ExperienceManager.Instance.GetLevelFromExp(ability.Exp) : (byte)0;
     }
 }

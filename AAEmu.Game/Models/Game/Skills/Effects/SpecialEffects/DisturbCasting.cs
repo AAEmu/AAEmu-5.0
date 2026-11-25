@@ -1,4 +1,6 @@
-﻿using System;
+using System;
+using AAEmu.Commons.Utils;
+using AAEmu.Game.Models.Tasks.Skills;
 
 using AAEmu.Game.Models.Game.Char;
 using AAEmu.Game.Models.Game.Units;
@@ -19,10 +21,12 @@ public class DisturbCasting : SpecialEffectAction
     {
         if (caster is Character) { Logger.Debug("Special effects: DisturbCasting chance {0}, delay {1}, value3 {2}, value4 {3}", chance, delay, value3, value4); }
 
-        if (target is Unit unit)
+        if (target is Unit unit && (chance <= 0 || chance >= 100 || Rand.Next(0, 100) < chance))
         {
             unit.ActivePlotState?.RequestCancellation();
-            // TODO: Find a way to cancel normal skills properly
+            var task = unit.SkillTask;
+            if (task?.Skill != null && task.Cancel())
+                task.Skill.Stop(unit, (task as EndChannelingTask)?._channelDoodad);
         }
     }
 }

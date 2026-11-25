@@ -37,6 +37,9 @@ public static class NpcWaterSurfaceOverrides
         if (npc == null)
             return false;
 
+        if (npc.IsUnderWater || npc.TemplateId is 13676 or 13677 or 13680)
+            return true;
+
         if (IsWaterSurfaceNpc(npc))
             return true;
 
@@ -76,7 +79,7 @@ public static class NpcWaterSurfaceOverrides
             return true;
 
         var probeZ = MathF.Max(point.Z, waterSurface) + WaterSurfaceProbeOffset;
-        var probedSurface = world.Water.GetWaterSurface(point with { Z = probeZ }, out _);
+        var probedSurface = world.GetWaterSurface(point with { Z = probeZ }, out _);
         if (!float.IsNaN(probedSurface) && !float.IsInfinity(probedSurface))
             waterSurface = probedSurface;
 

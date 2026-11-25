@@ -1,4 +1,4 @@
-﻿using System.Numerics;
+using System.Numerics;
 
 using AAEmu.Commons.Utils;
 using AAEmu.Game.Core.Managers;
@@ -47,6 +47,8 @@ public class Skill
     public Dictionary<uint, SkillHitType> HitTypes { get; set; }
     public BaseUnit InitialTarget { get; set; }//Temp Hack Fix. Replace this with UnitsEffected
     private bool _bypassGcd;
+    private int _cooldownArmed;
+    internal bool FromItemProc { get; init; }
     public bool Cancelled { get; set; } = false;
     public Action Callback { get; set; }
 
@@ -139,6 +141,18 @@ public class Skill
                     }
                 }
 
+                var cooldownOwner = GetCooldownOwner(unit, bypassGcd);
+                var blocked = SkillCooldownGateRules.CooldownBlocksCast(Template.SwitchToSkillCooldown,
+                    cooldownOwner.Cooldowns.CheckCooldown(Id), cooldownOwner.Cooldowns.CheckTagCooldown(Template.CooldownTags));
+                var exhausted = Template.ChargeCount > 1 &&
+                    cooldownOwner.Cooldowns.GetCharges(Id, Template.ChargeCount, Template.ChargeCooldownTime) == 0;
+                if ((blocked || exhausted) && character?.IgnoreSkillCooldowns != true)
+                {
+                    var fishingHold = character != null && Template.CastingTime == 0 &&
+                        Template.TargetType == SkillTargetType.Hostile && SkillManager.Instance.GetSkillTags(Id).Contains((uint)TagsEnum.FishingSkill);
+                    if (SkillCooldownGateRules.ShouldWaitForCooldown(false, fishingHold, Id, true))
+                        return SkillResult.CooldownTime;
+                }
                 unit.SkillLastUsed = DateTime.UtcNow;
             }
         }
@@ -167,6 +181,13 @@ public class Skill
             return SkillResult.NoTarget; // We should try to make sure this doesn't happen, but can happen with NPC skills
         }
 
+        if (target is Doodad itemChanger && character != null && Template.GetItemChangeEffect() is { } change)
+        {
+            var result = itemChanger.CheckItemChange(character, Template, change.Idx);
+            if (result != SkillResult.Success)
+                return result;
+        }
+
         // Unmount character if skill asks for it
         if (character is { IsRiding: true } && Template.Unmount)
         {
@@ -184,55 +205,6 @@ public class Skill
         if (ManaCost(unit) > unit.Mp)
             return SkillResult.LackMana;
 
-        // Get a TlId for this skill
-        TlId = SkillTlIdManager.GetNextId(caster);
-        // if (caster is Character)
-        Logger.Trace($"Created SkillTlId {TlId} for Skill {Template.Id}, Caster {caster.Name} ({caster.TemplateId}:{caster.ObjId}) with target {target.Name} ({target.TemplateId}:{target.ObjId})");
-
-        // If skill uses Plots, then start the plot
-        if (Template.Plot != null)
-        {
-            Task.Run(() => Template.Plot.RunAsync(caster, casterCaster, target, targetCaster, skillObject, this));
-            if (Template.PlotOnly)
-                return SkillResult.Success;
-        }
-
-        // Check if target is within range
-        var skillRange = caster.ApplySkillModifiers(this, SkillAttribute.Range, Template.MaxRange);
-        var targetDist = unit.GetDistanceTo(target, true);
-        if (target is House)
-        {
-            skillRange = targetDist; // HACKFIX for house
-        }
-        var minRangeCheck = Template.MinRange * 1.0;
-        var maxRangeCheck = skillRange;
-
-        // HackFix: for quest Unblock the Spring ( 3707 ), unable to use the boulder because of being "too close"
-        // The range of skill Remove Stone ( 16462 ) is defined as 100~200 which can't possibly be correct 
-        if (Template.TargetType == SkillTargetType.Doodad && Template.MinRange >= 100)
-        {
-            minRangeCheck = Template.MinRange / 100.0;
-        }
-
-        // HACKFIX : Used mostly for boats, since the actual position of the doodad is the boat's origin, and not where it is displayed
-        // TODO: Do a check based on model size or bounding box instead
-
-        // If weapon is used to calculate range, use that
-        if (Template.WeaponSlotForRangeId > 0)
-        {
-            var minWeaponRange = 0.0f; // Fist default
-            var maxWeaponRange = 3.0f; // Fist default
-            if (unit.Equipment.GetItemBySlot(Template.WeaponSlotForRangeId)?.Template is WeaponTemplate weaponTemplate)
-            {
-                minWeaponRange = weaponTemplate.HoldableTemplate.MinRange;
-                maxWeaponRange = weaponTemplate.HoldableTemplate.MaxRange;
-            }
-
-            minRangeCheck = minWeaponRange;
-            maxRangeCheck = maxWeaponRange;
-        }
-
-        // Используем ValidateRange для проверки дистанции
         var rangeValidation = ValidateRange(unit, target, Template);
         if (rangeValidation != SkillResult.Success)
         {
@@ -248,8 +220,6 @@ public class Skill
                 Logger.Info($"Stopped auto-attack due to range validation failure for skill {Template.Id}");
             }
 
-            SkillTlIdManager.ReleaseId(TlId);
-            TlId = 0;
             Logger.Info($"Range validation failed: {rangeValidation}, SkillTlId {TlId} for Skill {Template.Id}, Caster {caster.Name} ({caster.TemplateId}:{caster.ObjId}) with target {target.Name} ({target.TemplateId}:{target.ObjId})");
             return rangeValidation;
         }
@@ -298,6 +268,24 @@ public class Skill
                     return SkillResult.NoPerm;
                 }
             }
+        }
+
+        if (unit.SkillTask is EndChannelingTask previous && previous.Skill != this &&
+            previous.Skill.Template.StopChannelingOnStartSkill && previous.Cancel())
+            previous.Skill.Stop(unit, previous._channelDoodad);
+
+        var plot = Template.Plot;
+        BeginTimeline(caster, plot != null);
+        if (plot != null)
+        {
+            if (Template.PlotOnly)
+            {
+                ConsumeMana(caster);
+                StartGlobalCooldown(unit);
+                unit.Procs?.RollProcsForKind(Items.Procs.ProcChanceKind.FireSkill, target as Unit, this);
+            }
+            _ = plot.RunAsync(caster, casterCaster, target, targetCaster, skillObject, this);
+            if (Template.PlotOnly) return SkillResult.Success;
         }
 
         // Calculate casting time if needed
@@ -650,6 +638,59 @@ public class Skill
         return positionUnit;
     }
 
+    private static Unit GetCooldownOwner(Unit caster, bool bypassGcd) =>
+        !bypassGcd && caster is Units.Mate { OwnerObjId: > 0 } mount
+            ? WorldManager.Instance.GetUnit(mount.OwnerObjId) ?? caster
+            : caster;
+
+    private void StartGlobalCooldown(Unit unit)
+    {
+        if (_bypassGcd) return;
+        var gcd = Template.DefaultGcd ? (unit is Npc ? 1500 : 1000) : Template.CustomGcd;
+        if (gcd > 0) unit.GlobalCooldown = DateTime.UtcNow.AddMilliseconds(gcd * (unit.GlobalCooldownMul / 100));
+    }
+
+    private const int CastOwner = 1;
+    private const int PlotOwner = 2;
+    private int _timelineOwners = CastOwner;
+
+    internal void BeginTimeline(BaseUnit caster, bool hasPlot)
+    {
+        _timelineOwners = !hasPlot ? CastOwner : Template.PlotOnly ? PlotOwner : CastOwner | PlotOwner;
+        TlId = SkillTlIdManager.GetNextId(caster);
+    }
+
+    internal void ReleaseTimeline(bool plot)
+    {
+        var owner = plot ? PlotOwner : CastOwner;
+        var previous = Interlocked.And(ref _timelineOwners, ~owner);
+        if (previous != owner) return;
+        var id = TlId;
+        TlId = 0;
+        SkillTlIdManager.ReleaseId(id);
+    }
+
+    internal void ArmCooldown(Unit unit)
+    {
+        if (unit == null || Interlocked.Exchange(ref _cooldownArmed, 1) != 0)
+            return;
+
+        unit = GetCooldownOwner(unit, _bypassGcd);
+        if (Template.ChargeCount > 1 &&
+            unit.Cooldowns.ConsumeCharge(Id, Template.ChargeCount, Template.ChargeCooldownTime) > 0)
+            return;
+
+        var duration = Template.CooldownTime > 0
+            ? (uint)Math.Max(0, Math.Round(unit.ApplySkillModifiers(this, SkillAttribute.Cooldown, Template.CooldownTime)))
+            : 0u;
+        if (SkillCooldownGateRules.IsBasicAttack(Id))
+            duration = Math.Max(1000u, duration);
+        if (Template.SwitchToSkillCooldown)
+            duration = SkillCooldownGateRules.SwitchToCooldownDuration(duration, unit.Cooldowns.GetRemaining(Id, Template.CooldownTags));
+        if (duration > 0)
+            unit.Cooldowns.AddCooldown(Id, duration, Template.CooldownTags);
+    }
+
     public void Cast(BaseUnit caster, SkillCaster casterCaster, BaseUnit target, SkillCastTarget targetCaster, SkillObject skillObject)
     {
         if (caster is not Unit unit) { return; }
@@ -662,14 +703,7 @@ public class Skill
         //    return;
         //}
 
-        if (!_bypassGcd)
-        {
-            var gcd = Template.CustomGcd;
-            if (Template.DefaultGcd)
-                gcd = caster is Npc ? 1500 : 1000;
-
-            unit.GlobalCooldown = DateTime.UtcNow.AddMilliseconds(gcd * (unit.GlobalCooldownMul / 100));
-        }
+        StartGlobalCooldown(unit);
 
         if (caster is Npc && Template.SkillControllerId != 0)
         {
@@ -706,20 +740,12 @@ public class Skill
 #pragma warning restore CA1508 // Avoid dead conditional code
             }
         }
-        unit.SkillTask = null;
+        unit.TryClearSkillTask(this);
 
         ConsumeMana(caster);
 
-        // Для базовых навыков ближнего боя (ID=2,3,4) устанавливаем минимальный кулдаун 1000ms
-        // Это предотвращает слишком частое использование ближней атаки
-        var cooldownTime = Template.CooldownTime;
-        if ((Template.Id == 2 || Template.Id == 3 || Template.Id == 4) && cooldownTime < 1000)
-        {
-            cooldownTime = 1000;
-            Logger.Trace("Skill.Cast adjusted cooldown for melee skill {0} to {1}ms", Template?.Id, cooldownTime);
-        }
-
-        unit.Cooldowns.AddCooldown(Template.Id, (uint)cooldownTime);
+        ArmCooldown(unit);
+        unit.Procs?.RollProcsForKind(Items.Procs.ProcChanceKind.FireSkill, target as Unit, this);
 
         // if (Id == 2 || Id == 3 || Id == 4)
         // {
@@ -823,8 +849,7 @@ public class Skill
         caster.BroadcastPacket(new SCSkillStoppedPacket(unit.ObjId, Id), true);
         //unit.AutoAttackTask = null;
         //unit.IsAutoAttack = false; // turned off auto attack
-        SkillTlIdManager.ReleaseId(TlId);
-        TlId = 0;
+        ReleaseTimeline(plot: false);
     }
 
     public void StartChanneling(BaseUnit caster, SkillCaster casterCaster, BaseUnit target, SkillCastTarget targetCaster, SkillObject skillObject)
@@ -833,7 +858,7 @@ public class Skill
         if (Template.ChannelingBuffId != 0)
         {
             var buff = SkillManager.Instance.GetBuffTemplate(Template.ChannelingBuffId);
-            buff.Apply(caster, casterCaster, target, targetCaster, new CastSkill(Template.Id, TlId), new EffectSource(this), skillObject, DateTime.UtcNow);
+            buff.Apply(caster, casterCaster, caster, new SkillCastUnitTarget(caster.ObjId), new CastSkill(Template.Id, TlId), new EffectSource(this), skillObject, DateTime.UtcNow);
         }
 
         if (Template.ChannelingTargetBuffId != 0)
@@ -853,26 +878,27 @@ public class Skill
 
         var firedTarget = CreateFiredTarget(caster, targetCaster);
         caster.BroadcastPacket(new SCSkillFiredPacket(Id, TlId, casterCaster, firedTarget, this, skillObject, caster), true);
-        unit.SkillTask = new EndChannelingTask(this, caster, casterCaster, target, targetCaster, skillObject, doodad);
-        TaskManager.Instance.Schedule(unit.SkillTask, TimeSpan.FromMilliseconds(Template.ChannelingTime));
+        var channel = new EndChannelingTask(this, caster, casterCaster, target, targetCaster, skillObject, doodad);
+        unit.SkillTask = channel;
+        channel.Schedule();
     }
 
     public void EndChanneling(BaseUnit caster, Doodad channelDoodad, SkillCaster casterCaster)
     {
         if (caster is not Unit unit) { return; }
-        unit.SkillTask = null;
+        unit.TryClearSkillTask(this);
         if (Template.ChannelingBuffId != 0)
         {
             caster.Buffs.RemoveEffect(Template.ChannelingBuffId, Template.Id);
         }
         if (Template.ChannelingTargetBuffId != 0)
         {
-            InitialTarget.Buffs.RemoveEffect(Template.ChannelingTargetBuffId, Template.Id);
+            InitialTarget?.Buffs.RemoveEffect(Template.ChannelingTargetBuffId, Template.Id);
         }
 
         channelDoodad?.Delete();
 
-        EndSkill(caster);
+
 
         // TODO: добавил, так как для квеста 3469 нет события OnItemUse
         // TODO: added since there is no OnItemUse event for quest 3469 and other quests that require the use on non-consuming items
@@ -881,10 +907,10 @@ public class Skill
             player.ItemUseByTemplate(item.ItemTemplateId);
         }
 
-        unit.Events.OnChannelingCancel(this, new OnChannelingCancelArgs());
+        if (Cancelled) unit.Events.OnChannelingCancel(this, new OnChannelingCancelArgs());
     }
 
-    public void ScheduleEffects(BaseUnit caster, SkillCaster casterCaster, BaseUnit target, SkillCastTarget targetCaster, SkillObject skillObject)
+    public void ScheduleEffects(BaseUnit caster, SkillCaster casterCaster, BaseUnit target, SkillCastTarget targetCaster, SkillObject skillObject, bool alreadyFired = false)
     {
         if (caster is not Unit unit) { return; }
         if (Template.ToggleBuffId != 0)
@@ -902,7 +928,8 @@ public class Skill
             totalDelay += (int)(Template.FireAnim.CombatSyncTime * (unit.GlobalCooldownMul / 100));
 
         var firedTarget = CreateFiredTarget(caster, targetCaster);
-        caster.BroadcastPacket(new SCSkillFiredPacket(Id, TlId, casterCaster, firedTarget, this, skillObject, caster)
+        if (!alreadyFired)
+            caster.BroadcastPacket(new SCSkillFiredPacket(Id, TlId, casterCaster, firedTarget, this, skillObject, caster)
         {
             ComputedDelay = (short)totalDelay
         }, true);
@@ -1012,6 +1039,7 @@ public class Skill
             possibleTargets.Add(caster);
         }
 
+        var itemChange = targetSelf is Doodad && Template.GetItemChangeEffect() != null;
         foreach (var target in possibleTargets)
         {
             if (target is Unit targetUnit && Template.TargetType == SkillTargetType.Hostile)
@@ -1044,7 +1072,7 @@ public class Skill
                 }
                 HitTypes.TryAdd(targetUnit.ObjId, diceResult);
             }
-            else if (target is Doodad doodad)
+            else if (!itemChange && target is Doodad doodad)
             {
                 doodad.OnSkillHit(caster, Id);
             }
@@ -1204,7 +1232,8 @@ public class Skill
                 }
             }
 
-            if (player != null && (lastAppliedEffect.ConsumeItemId != 0 || consumeItemId != 0) && lastAppliedEffect.ConsumeItemCount > 0)
+            if (player != null && lastAppliedEffect.Template is not SpecialEffect { SpecialEffectTypeId: SpecialType.LearnSpecialAbility } &&
+                (lastAppliedEffect.ConsumeItemId != 0 || consumeItemId != 0) && lastAppliedEffect.ConsumeItemCount > 0)
             {
                 if (lastAppliedEffect.ConsumeSourceItem)
                 {
@@ -1232,7 +1261,8 @@ public class Skill
         }
 
         // This will handle all items with a reagent/product
-        var reagents = SkillManager.Instance.GetSkillReagentsBySkillId(Template.Id);
+        // Item changer completion debits the option and its skill reagents together.
+        var reagents = itemChange ? [] : SkillManager.Instance.GetSkillReagentsBySkillId(Template.Id);
         var skillProducts = SkillManager.Instance.GetSkillProductsBySkillId(Template.Id);
         if (reagents.Count > 0 || skillProducts.Count > 0)
         {
@@ -1337,6 +1367,8 @@ public class Skill
                 else
                 {
                     effect.Template.Apply(caster, casterCaster, target, thisTargetCaster, new CastSkill(Template.Id, TlId), new EffectSource(this), skillObject, DateTime.UtcNow, packets);
+                    if (itemChange && Cancelled)
+                        return;
 
                     if (player is { SkillCancelled: true }) { Cancelled = true; }
                 }
@@ -1461,8 +1493,7 @@ public class Skill
         Callback?.Invoke();
         unit.OnSkillEnd(this);
         caster.BroadcastPacket(new SCSkillEndedPacket(TlId), true);
-        SkillTlIdManager.ReleaseId(TlId);
-        TlId = 0;
+        ReleaseTimeline(plot: false);
 
         if (caster is Character character1 && character1.IgnoreSkillCooldowns)
             character1.ResetSkillCooldown(Template.Id, false);
@@ -1476,9 +1507,11 @@ public class Skill
     public void Stop(BaseUnit caster, Doodad channelDoodad = null, SkillCaster casterCaster = null)
     {
         if (caster is not Unit unit) { return; }
-        if (Template.ChannelingTime > 0)
+        if (unit.SkillTask is EndChannelingTask channel && channel.Skill == this)
         {
-            EndChanneling(caster, channelDoodad, casterCaster);
+            if (!channel.Close(false)) return;
+            Cancelled = true;
+            EndChanneling(caster, channelDoodad ?? channel._channelDoodad, casterCaster);
         }
 
         if (Template.ToggleBuffId != 0)
@@ -1489,10 +1522,9 @@ public class Skill
         caster.BroadcastPacket(new SCSkillEndedPacket(TlId), true);
         Callback?.Invoke();
         unit.OnSkillEnd(this);
-        unit.SkillTask = null;
+        unit.TryClearSkillTask(this);
         Cancelled = true;
-        SkillTlIdManager.ReleaseId(TlId);
-        TlId = 0;
+        ReleaseTimeline(plot: false);
 
         if (caster is Character character && character.IgnoreSkillCooldowns)
             character.ResetSkillCooldown(Template.Id, false);
@@ -1601,7 +1633,7 @@ AlwaysHit:
         var baseCost = ((caster.GetAbLevel((AbilityType)Template.AbilityId) - 1) * 1.6 + 8) * 3 / 3.65;
         var cost2 = baseCost * Template.ManaLevelMd + Template.ManaCost;
         var manaCost = (int)caster.SkillModifiersCache.ApplyModifiers(this, SkillAttribute.ManaCost, cost2);
-        return manaCost;
+        return Math.Max(0, manaCost);
     }
 
     public void ConsumeMana(BaseUnit caster)
@@ -1644,7 +1676,7 @@ AlwaysHit:
         {
             var minWeaponRange = 0.0f; // Кулаки по умолчанию
             var maxWeaponRange = 3.0f; // Кулаки по умолчанию
-            if (unit.Equipment.GetItemBySlot(template.WeaponSlotForRangeId)?.Template is WeaponTemplate weaponTemplate)
+            if (unit.Equipment?.GetItemBySlot(template.WeaponSlotForRangeId)?.Template is WeaponTemplate weaponTemplate)
             {
                 minWeaponRange = weaponTemplate.HoldableTemplate.MinRange;
                 maxWeaponRange = weaponTemplate.HoldableTemplate.MaxRange;

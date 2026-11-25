@@ -1,4 +1,4 @@
-﻿namespace AAEmu.Game.Models.Game.Skills.Effects;
+namespace AAEmu.Game.Models.Game.Skills.Effects;
 
 public enum SpecialType
 {
@@ -144,7 +144,13 @@ public enum SpecialType
     PlayAttachmentAnim = 149,
     PlaySkillControllerAttachmentAnim = 150,
     ItemSmelting = 151,
+    ReduceCooldown = 153,
+    FamilyLevelChange = 154,
     RestoreDisableEnchant = 156,
+    ChangeBuffToleranceStep = 157,
+    ChargeCooldown = 158,
     ActivateMigrationPendant = 162, // выбор (активировать): изменить страницу со статами
-    EquipmentAwakening = 165  // 
+    EquipmentAwakening = 165,
+    ChangeChargeSkillCount = 166,
+    ChangeChargeCooldown = 167
 }

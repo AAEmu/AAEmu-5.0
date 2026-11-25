@@ -1,12 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Numerics;
 
 using NLog;
 
-using AAEmu.Commons.Exceptions;
 using AAEmu.Game.IO;
 using AAEmu.Game.Models.CryEngine.Entities;
 using AAEmu.Game.Models.CryEngine.Readers;
@@ -19,257 +17,31 @@ public class BaseBaiLoader(WorldTemplate parentWorldTemplate)
     private static Logger Logger { get; } = LogManager.GetCurrentClassLogger();
     private WorldTemplate ParentWorldTemplate { get; } = parentWorldTemplate;
     public List<AreasMissionReader> AreasMissionReaders { get; } = [];
-    // TODO: Uncomment when NetMissionReader, VertexMissionReader and NodeDescriptor are ported
-    // public List<NetMissionReader> NetMissionReaders { get; } = [];
-    // public List<VertexMissionReader> VertexMissionReaders { get; } = [];
-    // public List<NetMissionReader> HideMissionReaders { get; } = [];
 
-    /// <summary>
-    /// Loads .bai files data from a given zone or path folder
-    /// </summary>
-    /// <param name="zoneOrPathsFolder"></param>
-    /// <param name="additiveLoad"></param>
-    /// <exception cref="GameException"></exception>
-    public void LoadBaiFilesFromFolder(string zoneOrPathsFolder, bool additiveLoad = false)
+    /// <summary>AAFree 5.0.7.0 stores area polygons in areasmission0.bai. The navigation planner owns net/verts.</summary>
+    public bool LoadAreaMission(string folder, uint zoneKey, Vector3 offset)
     {
-        var worldFolder = Path.Combine("game", "worlds", ParentWorldTemplate.Name);
-
-        if (!additiveLoad)
-            ClearData();
-
-        Logger.Debug($"LoadBaiFilesFromFolder {zoneOrPathsFolder}");
+        var file = Path.Combine("game", "worlds", ParentWorldTemplate.Name,
+            zoneKey == 0 ? "paths" : "zone", folder, "areasmission0.bai");
+        using var stream = ClientFileManager.GetFileStream(file);
+        if (stream == null || stream.Length <= 20)
+            return false;
         try
         {
-            // AreasMission*.bai
-            var areaFiles = GetFiles("areasmission*.bai", zoneOrPathsFolder);
-            foreach (var areaFile in areaFiles)
-            {
-                // Try to get zone key from folder name
-                var areaFolderName = Path.GetFileName(Path.GetDirectoryName(areaFile)) ?? "";
-
-                if (string.IsNullOrWhiteSpace(areaFolderName))
-                    continue;
-
-                // Skip file if it doesn't exist anymore for whatever reason
-                if (!ClientFileManager.FileExists(areaFile))
-                    continue;
-
-                var (zoneKey, pathBlockX, pathBlockY) = GetZoneAndOffsetsByName(areaFolderName);
-                var targetOffset = GetTargetOffsetByZoneOrPath(zoneKey, pathBlockX, pathBlockY);
-
-                // Load all .bai files for data
-                var fileStream = ClientFileManager.GetFileStream(areaFile);
-                // Ignore files that are too small or null streams
-                if (fileStream == null || fileStream.Length <= 20)
-                {
-                    fileStream?.Dispose();
-                    continue;
-                }
-
-                try
-                {
-                    var area = new AreasMissionReader(fileStream, zoneKey);
-                    area.ReaderPointOffset = targetOffset;
-                    area.ReadFile();
-                    AreasMissionReaders.Add(area);
-                }
-                catch (Exception ex)
-                {
-                    Logger.Debug($"Areas File Exception: {ex}, in {areaFile}, area offset {targetOffset}, skipping the rest of this file");
-                }
-                finally
-                {
-                    fileStream.Dispose();
-                }
-            }
-
-            // TODO: Uncomment when NetMissionReader is ported
-            /*
-            // NetMission*.bai
-            var netFiles = GetFiles("netmission*.bai", zoneOrPathsFolder);
-            foreach (var netFile in netFiles)
-            {
-                var netFolderName = Path.GetFileName(Path.GetDirectoryName(netFile)) ?? "";
-                if (string.IsNullOrWhiteSpace(netFolderName))
-                    continue;
-
-                var (zoneKey, pathBlockX, pathBlockY) = GetZoneAndOffsetsByName(netFolderName);
-                var targetOffset = GetTargetOffsetByZoneOrPath(zoneKey, pathBlockX, pathBlockY);
-
-                using var fs = ClientFileManager.GetFileStream(netFile);
-                var net = new NetMissionReader(fs, zoneKey);
-                try
-                {
-                    net.ReaderPointOffset = targetOffset;
-                    net.ReadFile();
-                    NetMissionReaders.Add(net);
-                }
-                catch (Exception ex)
-                {
-                    Logger.Debug($"Net File Exception: {ex}, in {netFile}");
-                }
-            }
-
-            // VertexMission*.bai
-            var vertexFiles = GetFiles("vertsmission*.bai", zoneOrPathsFolder);
-            foreach (var vertexFile in vertexFiles)
-            {
-                var vertexFolderName = Path.GetFileName(Path.GetDirectoryName(vertexFile)) ?? "";
-                if (string.IsNullOrWhiteSpace(vertexFolderName))
-                    continue;
-
-                var (zoneKey, pathBlockX, pathBlockY) = GetZoneAndOffsetsByName(vertexFolderName);
-                var targetOffset = GetTargetOffsetByZoneOrPath(zoneKey, pathBlockX, pathBlockY);
-
-                var fileStream = ClientFileManager.GetFileStream(vertexFile);
-                if (fileStream == null)
-                    continue;
-
-                try
-                {
-                    var vertex = new VertexMissionReader(fileStream, zoneKey);
-                    vertex.ReaderPointOffset = targetOffset;
-                    vertex.ReadFile();
-                    VertexMissionReaders.Add(vertex);
-                }
-                catch (Exception ex)
-                {
-                    Logger.Debug($"Vertex File Exception: {ex}, in {vertexFile}");
-                }
-                finally
-                {
-                    fileStream.Dispose();
-                }
-            }
-
-            // HideMission*.bai
-            var hideFiles = GetFiles("hidemission*.bai", zoneOrPathsFolder);
-            foreach (var hideFile in hideFiles)
-            {
-                var hideFolderName = Path.GetFileName(Path.GetDirectoryName(hideFile)) ?? "";
-                if (string.IsNullOrWhiteSpace(hideFolderName))
-                    continue;
-
-                var (zoneKey, pathBlockX, pathBlockY) = GetZoneAndOffsetsByName(hideFolderName);
-                var targetOffset = GetTargetOffsetByZoneOrPath(zoneKey, pathBlockX, pathBlockY);
-
-                using var fs = ClientFileManager.GetFileStream(hideFile);
-                var hide = new NetMissionReader(fs, zoneKey);
-                try
-                {
-                    hide.ReaderPointOffset = targetOffset;
-                    hide.ReadFile();
-                    HideMissionReaders.Add(hide);
-                }
-                catch (Exception ex)
-                {
-                    Logger.Debug($"Hide File Exception: {ex}, in {hideFile}");
-                }
-            }
-            */
+            var area = new AreasMissionReader(stream, zoneKey) { ReaderPointOffset = offset };
+            area.ReadFile();
+            area.RawStream = null;
+            AreasMissionReaders.Add(area);
+            return true;
         }
         catch (Exception ex)
         {
-            Logger.Error(ex.Message);
-            throw new GameException($"Exception loading files from {zoneOrPathsFolder}: {ex.Message}");
-        }
-
-        return;
-
-        // ZoneKey,PathX, PathY
-        (uint, uint, uint) GetZoneAndOffsetsByName(string folderName)
-        {
-            var pathBlockX = 0u;
-            var pathBlockY = 0u;
-            if (folderName.Contains("_"))
-            {
-                // This is a path folder, not a zone folder
-                var sectorSplit = folderName.Split("_");
-                if (sectorSplit.Length == 2)
-                {
-                    if (!uint.TryParse(sectorSplit[0], out pathBlockX))
-                        pathBlockX = 0u;
-                    if (!uint.TryParse(sectorSplit[1], out pathBlockY))
-                        pathBlockY = 0u;
-                }
-            }
-
-            if (!uint.TryParse(folderName, out var zoneKey))
-                zoneKey = 0u;
-            return (zoneKey, pathBlockX, pathBlockY);
-        }
-
-        string[] GetFiles(string searchPattern, string forZones)
-        {
-            var rootFolder = worldFolder;
-
-            if (!string.IsNullOrWhiteSpace(forZones))
-            {
-                rootFolder = Path.Combine(rootFolder, forZones.Contains('_') ? "paths" : "zone", forZones);
-            }
-
-            return ClientFileManager.GetFilesInDirectory(rootFolder, searchPattern, true).ToArray();
-        }
-
-        Vector3 GetTargetOffsetByZoneOrPath(uint zoneKey, uint pathBlockX, uint pathBlockY)
-        {
-            if (zoneKey == 0 || !ParentWorldTemplate.XmlWorld.Zones.TryGetValue(zoneKey, out var xmlWorldZone))
-                return new Vector3(pathBlockX * 256f, pathBlockY * 256f, 0f);
-            return new Vector3(xmlWorldZone.OriginX * 1024f, xmlWorldZone.OriginY * 1024f, 0f);
+            Logger.Warn(ex, "Could not read area mission {0}", file);
+            return false;
         }
     }
 
-    private void ClearData()
-    {
-        AreasMissionReaders.Clear();
-        // TODO: Uncomment when NetMissionReader, VertexMissionReader are ported
-        // NetMissionReaders.Clear();
-        // VertexMissionReaders.Clear();
-        // HideMissionReaders.Clear();
-    }
-
-    // TODO: Uncomment when NodeDescriptor (Entities) is ported
-    /*
-    public NodeDescriptor FindClosestNetMissionNode(Vector3 pos)
-    {
-        NodeDescriptor nearestNode = null;
-        var nearestDistance = float.MaxValue;
-        foreach (var netMissionReader in NetMissionReaders)
-        {
-            foreach (var (index, nodeDescriptor) in netMissionReader.NodeDescriptorList)
-            {
-                if (nearestNode == null)
-                {
-                    nearestNode = nodeDescriptor;
-                    nearestDistance = (nearestNode.Pos - pos).Length();
-                    continue;
-                }
-                var thisDistance = (pos - nodeDescriptor.Pos).Length();
-                if (thisDistance < nearestDistance)
-                {
-                    nearestNode = nodeDescriptor;
-                    nearestDistance = thisDistance;
-                }
-
-                if (nearestDistance <= 0.0001f)
-                {
-                    return nearestNode;
-                }
-            }
-        }
-        return nearestNode;
-    }
-    */
-
-    /// <summary>
-    /// Returns nearby obstacle descriptors from vertsmission data.
-    /// NOTE: VertexMissionReader is not yet ported — always returns empty list.
-    /// Stub added to allow NpcPathfindingImproved.cs to compile.
-    /// </summary>
-    public List<ObstacleDataDescriptor> GetNearbyObstacleDescriptors(
-        Vector3 pos, float searchRadius, float maxHeightOffset = 8f, int maxResults = 64)
-    {
-        // VertexMissionReader is not ported yet — return empty list.
-        return [];
-    }
+    // The legacy walker asks for vertex descriptors. The area reader only owns polygon data.
+    public List<ObstacleDataDescriptor> GetNearbyObstacleDescriptors(Vector3 pos, float searchRadius,
+        float maxHeightOffset = 8f, int maxResults = 64) => [];
 }

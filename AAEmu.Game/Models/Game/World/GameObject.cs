@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 
 using AAEmu.Game.Core.Managers;
@@ -147,7 +147,7 @@ public class GameObject : IGameObject
     public virtual void AddVisibleObject(Character character)
     {
         if ((Transform != null) && (Transform.Children.Count > 0))
-            foreach (var child in Transform.Children.ToArray())
+            foreach (var child in Transform.Children)
                 //if (child?.GameObject != character) // Never send to self, or the client crashes
                 child?.GameObject?.AddVisibleObject(character);
     }
@@ -160,7 +160,7 @@ public class GameObject : IGameObject
             character.SendPacket(new SCTargetChangedPacket(character.ObjId, 0));
         }
         if ((Transform != null) && (Transform.Children.Count > 0))
-            foreach (var child in Transform.Children.ToArray())
+            foreach (var child in Transform.Children)
                 //if (child?.GameObject != character) // Never send to self, or the client crashes
                 child?.GameObject?.RemoveVisibleObject(character);
     }

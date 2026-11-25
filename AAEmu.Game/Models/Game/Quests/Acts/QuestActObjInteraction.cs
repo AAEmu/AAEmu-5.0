@@ -1,4 +1,4 @@
-﻿using AAEmu.Game.Core.Managers;
+using AAEmu.Game.Core.Managers;
 using AAEmu.Game.Models.Game.Quests.Templates;
 using AAEmu.Game.Models.Game.Units;
 using AAEmu.Game.Models.Game.World;
@@ -10,6 +10,7 @@ public class QuestActObjInteraction(QuestComponentTemplate parentComponent) : Qu
     public override bool CountsAsAnObjective => true;
     public WorldInteractionType WorldInteractionId { get; set; }
     public uint DoodadId { get; set; }
+    public IReadOnlySet<uint> DoodadGroup { get; set; }
     public bool UseAlias { get; set; }
     public bool TeamShare { get; set; }
     public uint HighlightDoodadId { get; set; }
@@ -44,43 +45,25 @@ public class QuestActObjInteraction(QuestComponentTemplate parentComponent) : Qu
     
     public override void OnInteraction(QuestAct questAct, object sender, OnInteractionArgs args)
     {
-        if (questAct.Id != ActId)
+        if (questAct.Id != ActId || args.Interaction != WorldInteractionId || args.DoodadId == 0 ||
+            (args.DoodadId != DoodadId && DoodadGroup?.Contains(args.DoodadId) != true))
             return;
-
-        if (args.DoodadId != DoodadId)
-            return;
-
-        Logger.Debug($"{QuestActTemplateName}({DetailId}).OnInteraction: Quest: {questAct.QuestComponent.Parent.Parent.TemplateId}, Owner {questAct.QuestComponent.Parent.Parent.Owner.Name} ({questAct.QuestComponent.Parent.Parent.Owner.Id}), WorldInteractionId {WorldInteractionId}, DoodadId {DoodadId}, TeamShare {TeamShare}, Phase {Phase}.");
-        AddObjective((QuestAct)questAct, 1);
-        
         var player = questAct.QuestComponent.Parent.Parent.Owner;
-        if (player.Id == args.SourcePlayer.Id)
+        var source = args.SourcePlayer;
+        if (source == null || (source.Id != player.Id && !TeamShare))
+            return;
+        AddObjective(questAct, 1);
+        if (!TeamShare || args.SharedWithTeam || source.Id != player.Id)
+            return;
+        args.SharedWithTeam = true;
+        var team = TeamManager.Instance.GetTeamByObjId(player.ObjId);
+        if (team == null)
+            return;
+        foreach (var member in team.Members)
         {
-            // Handle interaction that only apply to source player
-            // TODO Verify: Is Phase here what is actually used to move the Doodad to that phase, or is it the WI that causes the change
-            
-            // Handle Team sharing (if needed)
-            if (TeamShare)
-            {
-                // Delegate also to other team members
-                var myTeam = TeamManager.Instance.GetTeamByObjId(player.ObjId);
-                if (myTeam != null)
-                {
-                    foreach (var teamMember in myTeam.Members)
-                    {
-                        if (teamMember == null)
-                            continue;
-                        // Skip self
-                        if (teamMember.Character.Id == player.Id)
-                            continue;
-
-                        // TODO: Range check?
-
-                        // Directly call OnInteraction on team members to avoid loops/duplicates
-                        teamMember.Character.Events.OnInteraction(sender, args);
-                    }
-                }
-            }
+            var recipient = member?.Character;
+            if (recipient != null && recipient.Id != player.Id && recipient.Transform.WorldId == player.Transform.WorldId)
+                recipient.Events.OnInteraction(sender, args);
         }
     }
 }

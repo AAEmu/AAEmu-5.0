@@ -12,7 +12,7 @@ using AAEmu.Game.Models.CryEngine.Loaders;
 using AAEmu.Game.Models.CryEngine.Objects;
 using AAEmu.Game.Physics;
 
-using Jitter2.LinearMath;
+using AAEmu.Geometry;
 
 using NLog;
 
@@ -25,7 +25,12 @@ public class WorldCell
     public WorldTemplate Template { get; init; }
     public int CellX { get; init; }
     public int CellY { get; init; }
-    public bool Loaded { get; private set; }
+    private volatile bool _loaded;
+    public bool Loaded
+    {
+        get => _loaded;
+        private set => _loaded = value;
+    }
     private readonly Lock _loadLock = new();
     private Vector3 CellOffset { get; set; }
     internal ushort[,] HeightMap { get; private set; }
@@ -33,14 +38,9 @@ public class WorldCell
     private float MaxHeight { get; set; }
 
     /// <summary>
-    /// Bai files data to use in this cell
+    /// World-space bounds in game coordinates
     /// </summary>
-    public BaseBaiLoader[,] BaiLoader { get; set; }
-
-    /// <summary>
-    /// Bounding box for use in Jitter
-    /// </summary>
-    public JBoundingBox BoundingBox { get; private set; }
+    public GeometryBounds BoundingBox { get; private set; }
 
     /// <summary>Prefab tree from cell <c>client/object.dat</c> (CryEngine).</summary>
     public ObjectsFile LoadedObjectDat { get; set; }
@@ -52,67 +52,10 @@ public class WorldCell
         Template = template;
         CellOffset = new Vector3(CellX * WorldManager.CELL_SIZE, CellY * WorldManager.CELL_SIZE, 0f);
         // Default bounding box
-        BoundingBox = new JBoundingBox(
-            new JVector(CellOffset.X, 0f, CellOffset.Y),
-            new JVector(CellOffset.X + WorldManager.CELL_SIZE, 0f, CellOffset.Y + WorldManager.CELL_SIZE)
+        BoundingBox = new GeometryBounds(
+            new Vector3(CellOffset.X, CellOffset.Y, 0f),
+            new Vector3(CellOffset.X + WorldManager.CELL_SIZE, CellOffset.Y + WorldManager.CELL_SIZE, 0f)
             );
-        BaiLoader = new BaseBaiLoader[4, 4]
-        {
-            { null, null, null, null },
-            { null, null, null, null },
-            { null, null, null, null },
-            { null, null, null, null }
-        };
-    }
-
-    /// <summary>
-    /// Load the *.bai files for this Cell if GeoDataMode is enabled
-    /// </summary>
-    private void LoadBaiFiles()
-    {
-        if (!AppConfiguration.Instance.World.GeoDataMode)
-            return; // Don't load navmesh if GeoDataMode is disabled
-
-        // If we already loaded zone bai data for this world template, then don't try to load the cell one
-        // Instead reference the zone bai directly
-        if (Template.ZoneBaiLoader.Count > 0)
-        {
-            // This is zone grabbing is just an estimate, but should be good enough for this purpose
-            // Ideally you'd check all 256 sectors in the cell and take it's median, but feels like overkill here
-            var zoneKey = Template.ZoneKeyByRegions[CellX * WorldManager.SECTORS_PER_CELL, CellY * WorldManager.SECTORS_PER_CELL];
-            if (Template.ZoneBaiLoader.TryGetValue(zoneKey, out var parentZoneBaiLoader))
-            {
-                // Assign it for all paths in this cell
-                for (var y = 0; y < 4; y++)
-                {
-                    for (var x = 0; x < 4; x++)
-                    {
-                        BaiLoader[x, y] = parentZoneBaiLoader;
-                    }
-                }
-            }
-            else
-            {
-                Logger.Warn($"WorldTemplate {Template.Name} has Zone bai files data loaded ({Template.ZoneBaiLoader.Count} zones), but could not find a matching file for this cell {zoneKey}");
-            }
-            return;
-        }
-
-        // Load the 4x4 grid of path folders into this cell
-        for (var y = 0; y < 4; y++)
-        {
-            for (var x = 0; x < 4; x++)
-            {
-                var pathX = (uint)(CellX * 4 + x);
-                var pathY = (uint)(CellY * 4 + y);
-                var pathFolder = $"{pathX:000}_{pathY:000}";
-                var pathBaiLoader = new BaseBaiLoader(Template);
-                pathBaiLoader.LoadBaiFilesFromFolder(pathFolder); // (x != 0 || y != 0)
-                BaiLoader[x, y] = pathBaiLoader;
-                if (!Template.PathBaiLoader.TryAdd((pathX, pathY), pathBaiLoader))
-                    Logger.Warn($"PathBaiLoader already contains key ({pathX}, {pathY}) for template {Template.Name}");
-            }
-        }
     }
 
     /// <summary>
@@ -130,8 +73,11 @@ public class WorldCell
                 return this;
 
             HeightMap = new ushort[WorldManager.CELL_HMAP_RESOLUTION, WorldManager.CELL_HMAP_RESOLUTION];
-            LoadBaiFiles();
-            Loaded = LoadCellHeightMapFromClientData();
+            if (LoadCellHeightMapFromClientData())
+            {
+                LoadCellObjects();
+                Loaded = true;
+            }
         }
         return this;
     }
@@ -197,22 +143,17 @@ public class WorldCell
         #endregion
 
         // Update bounding box
-        BoundingBox = new JBoundingBox(
-            new JVector(CellOffset.X, MinHeight, CellOffset.Y),
-            new JVector(CellOffset.X + WorldManager.CELL_SIZE, MaxHeight, CellOffset.Y + WorldManager.CELL_SIZE)
+        BoundingBox = new GeometryBounds(
+            new Vector3(CellOffset.X, CellOffset.Y, MinHeight),
+            new Vector3(CellOffset.X + WorldManager.CELL_SIZE, CellOffset.Y + WorldManager.CELL_SIZE, MaxHeight)
         );
 
-        var cellFolder = Path.Combine("game", "worlds", Template.Name, "cells", cellFileName);
+        return true;
+    }
 
-        // Load statobjs.dat — contains the list of CGF model paths indexed by brush.PathId
-        MaterialsFile statObjsFiles = null;
-        var statObjsFile = Path.Combine(cellFolder, "client", "statobjs.dat");
-        if (ClientFileManager.FileExists(statObjsFile))
-        {
-            var statObjs = new MaterialsFile(statObjsFile);
-            if (statObjs.ReadFile())
-                statObjsFiles = statObjs;
-        }
+    private void LoadCellObjects()
+    {
+        var cellFolder = Path.Combine("game", "worlds", Template.Name, "cells", $"{CellX:000}_{CellY:000}");
 
         var objectDatFile = Path.Combine(cellFolder, "client", "object.dat");
         if (ClientFileManager.FileExists(objectDatFile))
@@ -227,23 +168,10 @@ public class WorldCell
                     Logger.Error($"Error loading objects from {objectDatFile}, only {objects.AssetPathsList.Count} assets and {objects.PrefabsList.Count} prefabs read");
             }
 
-            // Register brush and voxel objects into the static geometry index of each world instance
-            // that uses this template. This enables floor-height raycasting and wall-segment checks for NPCs.
-            if (LoadedObjectDat.PrefabsList.Count > 0)
-            {
-                IngestObjectDatIntoStaticGeometryIndex(LoadedObjectDat, statObjsFiles);
-            }
+            foreach (var prefab in LoadedObjectDat.PrefabsList)
+                if (prefab is ObjectDataType6Voxel voxel)
+                    Template.StaticGeometryIndex.AddVoxel(this, voxel);
         }
-
-        #region update_physics_hmap
-
-        // TODO: Port GetWorldsByTemplate from nikes, then update physics heightmaps
-        // In nikes this iterates WorldInstance objects via WorldManager.Instance.GetWorldsByTemplate(Template.Id)
-        // and calls worldInstance.Physics?.UpdateHeightMapFromCellBody(this) and worldInstance.Water.AddFromCellData(this)
-        // Our World class needs a Template property and WorldManager needs GetWorldsByTemplate()
-
-        #endregion
-        return true;
     }
 
     /// <summary>
@@ -279,48 +207,4 @@ public class WorldCell
 
     public Vector3 GetCellWorldOffset() => CellOffset;
 
-    /// <summary>
-    /// Iterates the PrefabsList of the given ObjectsFile and registers all brush and voxel objects
-    /// into the <see cref="WorldStaticGeometryIndex"/> of every loaded world that uses this template.
-    /// Called once after object.dat is successfully parsed for this cell.
-    /// </summary>
-    private void IngestObjectDatIntoStaticGeometryIndex(ObjectsFile objectsFile, MaterialsFile statObjsFiles)
-    {
-        try
-        {
-            var worlds = WorldManager.Instance.GetWorlds();
-            if (worlds == null || worlds.Length == 0)
-                return;
-
-            foreach (var world in worlds)
-            {
-                if (world?.Physics?.StaticGeometryIndex == null)
-                    continue;
-                if (world.Template?.Id != Template.Id)
-                    continue;
-
-                var index = world.Physics.StaticGeometryIndex;
-                foreach (var prefab in objectsFile.PrefabsList)
-                {
-                    switch (prefab)
-                    {
-                        case ObjectDataType1Brush brush:
-                            // statobjs.dat contains the CGF model paths indexed by brush.PathId
-                            var modelPath = statObjsFiles != null && brush.PathId >= 0 && brush.PathId < statObjsFiles.MaterialList.Count
-                                ? statObjsFiles.MaterialList[brush.PathId]
-                                : string.Empty;
-                            index.AddBrush(this, brush, modelPath, string.Empty);
-                            break;
-                        case ObjectDataType6Voxel voxel:
-                            index.AddVoxel(this, voxel);
-                            break;
-                    }
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.Warn(ex, $"WorldCell {CellX},{CellY}: Failed to ingest object.dat into StaticGeometryIndex");
-        }
-    }
 }

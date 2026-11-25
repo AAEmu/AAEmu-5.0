@@ -5,7 +5,8 @@ using System.Runtime.CompilerServices;
 using AAEmu.Game.Core.Managers.World;
 using AAEmu.Game.Physics;
 
-using Jitter2.LinearMath;
+using AAEmu.Geometry;
+using System.Numerics;
 
 using Xunit;
 
@@ -46,9 +47,9 @@ public class WorldGetHeightStaticGeoTests
         float jMaxX, float jMaxY, float jMaxZ)
     {
         var index = new WorldStaticGeometryIndex();
-        InjectEntry(index, new FakeEntry(new JBoundingBox(
-            new JVector(jMinX, jMinY, jMinZ),
-            new JVector(jMaxX, jMaxY, jMaxZ))));
+        InjectEntry(index, new FakeEntry(new GeometryBounds(
+            new Vector3(jMinX, jMinY, jMinZ),
+            new Vector3(jMaxX, jMaxY, jMaxZ))));
         return BuildWorldWithIndex(index);
     }
 
@@ -82,34 +83,34 @@ public class WorldGetHeightStaticGeoTests
 
     private sealed class FakeEntry : IStaticGeometryEntry
     {
-        public JBoundingBox WorldAabb { get; }
-        private readonly List<JTriangle> _triangles;
+        public GeometryBounds WorldAabb { get; }
+        private readonly List<CollisionTriangle> _triangles;
 
-        public FakeEntry(JBoundingBox aabb)
+        public FakeEntry(GeometryBounds aabb)
         {
             WorldAabb = aabb;
             _triangles = BuildBoxTriangles(aabb);
         }
 
-        private static List<JTriangle> BuildBoxTriangles(JBoundingBox b)
+        private static List<CollisionTriangle> BuildBoxTriangles(GeometryBounds b)
         {
             var mn = b.Min; var mx = b.Max;
-            var c000 = new JVector(mn.X, mn.Y, mn.Z); var c100 = new JVector(mx.X, mn.Y, mn.Z);
-            var c010 = new JVector(mn.X, mx.Y, mn.Z); var c110 = new JVector(mx.X, mx.Y, mn.Z);
-            var c001 = new JVector(mn.X, mn.Y, mx.Z); var c101 = new JVector(mx.X, mn.Y, mx.Z);
-            var c011 = new JVector(mn.X, mx.Y, mx.Z); var c111 = new JVector(mx.X, mx.Y, mx.Z);
+            var c000 = new Vector3(mn.X, mn.Y, mn.Z); var c100 = new Vector3(mx.X, mn.Y, mn.Z);
+            var c010 = new Vector3(mn.X, mx.Y, mn.Z); var c110 = new Vector3(mx.X, mx.Y, mn.Z);
+            var c001 = new Vector3(mn.X, mn.Y, mx.Z); var c101 = new Vector3(mx.X, mn.Y, mx.Z);
+            var c011 = new Vector3(mn.X, mx.Y, mx.Z); var c111 = new Vector3(mx.X, mx.Y, mx.Z);
             return
             [
-                new JTriangle(c000, c100, c010), new JTriangle(c100, c110, c010),
-                new JTriangle(c001, c011, c101), new JTriangle(c101, c011, c111),
-                new JTriangle(c000, c001, c100), new JTriangle(c100, c001, c101),
-                new JTriangle(c010, c110, c011), new JTriangle(c110, c111, c011),
-                new JTriangle(c000, c010, c001), new JTriangle(c010, c011, c001),
-                new JTriangle(c100, c101, c110), new JTriangle(c110, c101, c111),
+                new CollisionTriangle(c000, c100, c010), new CollisionTriangle(c100, c110, c010),
+                new CollisionTriangle(c001, c011, c101), new CollisionTriangle(c101, c011, c111),
+                new CollisionTriangle(c000, c001, c100), new CollisionTriangle(c100, c001, c101),
+                new CollisionTriangle(c010, c110, c011), new CollisionTriangle(c110, c111, c011),
+                new CollisionTriangle(c000, c010, c001), new CollisionTriangle(c010, c011, c001),
+                new CollisionTriangle(c100, c101, c110), new CollisionTriangle(c110, c101, c111),
             ];
         }
 
-        public List<JTriangle> GetTransformedTriangles() => _triangles;
+        public List<CollisionTriangle> GetTransformedTriangles() => _triangles;
     }
 
     // -----------------------------------------------------------------------
@@ -170,10 +171,10 @@ public class WorldGetHeightStaticGeoTests
     {
         // Lower top = 10, upper top = 20; referenceZ = 22 → expect upper (20).
         var index = new WorldStaticGeometryIndex();
-        InjectEntry(index, new FakeEntry(new JBoundingBox(
-            new JVector(0f, 5f, 0f), new JVector(50f, 10f, 50f))));
-        InjectEntry(index, new FakeEntry(new JBoundingBox(
-            new JVector(0f, 15f, 0f), new JVector(50f, 20f, 50f))));
+        InjectEntry(index, new FakeEntry(new GeometryBounds(
+            new Vector3(0f, 5f, 0f), new Vector3(50f, 10f, 50f))));
+        InjectEntry(index, new FakeEntry(new GeometryBounds(
+            new Vector3(0f, 15f, 0f), new Vector3(50f, 20f, 50f))));
         var world = BuildWorldWithIndex(index);
 
         var result = world.GetHeight(25f, 25f, 22f);

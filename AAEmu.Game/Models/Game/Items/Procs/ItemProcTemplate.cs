@@ -13,6 +13,9 @@ public class ItemProcTemplate
     public uint ChanceRate { get; set; }
     public uint ChanceParam { get; set; } // Always zero in 1.2
     public uint CooldownSec { get; set; }
+    public bool OrUnitReqs { get; set; }
+    public uint TriggerSkillId { get; set; }
+    public uint TriggerTagId { get; set; }
     public bool Finisher { get; set; }
     public uint ItemLevelBasedChanceBonus { get; set; }
 

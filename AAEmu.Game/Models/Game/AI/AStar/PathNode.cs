@@ -2,13 +2,10 @@
 
 #nullable enable annotations
 
-using System;
-using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Numerics;
 
 using AAEmu.Game.Core.Managers;
-using AAEmu.Game.Models;
 
 namespace AAEmu.Game.Models.Game.AI.AStar;
 
@@ -156,7 +153,7 @@ public class PathNode
                 LastPathLength = pathLen;
 
                 result.Add(EndPointPos);
-                var reducedQueue = AiGeoDataManager.Instance.ReducePath(result, 4);
+                var reducedQueue = AiGeoDataManager.Instance.ReducePath(world, result, 4);
                 result = reducedQueue.ToList();
                 Position = result[0];
                 CurrentTargetPos = Vector3.Zero;
@@ -233,7 +230,7 @@ public class PathNode
                 LastPathLength = pathLen;
 
                 result.Add(EndPointPos);
-                var reducedQueue = AiGeoDataManager.Instance.ReducePath(result, 4);
+                var reducedQueue = AiGeoDataManager.Instance.ReducePath(world, result, 4);
                 result = reducedQueue.ToList();
                 Position = result[0];
                 CurrentTargetPos = Vector3.Zero;
@@ -346,7 +343,7 @@ public class PathNode
         foreach (var (linkLength, neighbourPos) in neighbours)
         {
             // Check if the neighbour position is in a forbidden area
-            if (geoData.CheckImpossibleWalk(neighbourPos))
+            if (geoData.CheckImpossibleWalk(world, neighbourPos))
                 continue;
 
             // Calculate G cost (cumulative from start)

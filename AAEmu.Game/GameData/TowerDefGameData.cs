@@ -14,11 +14,15 @@ public class TowerDefGameData : Singleton<TowerDefGameData>, IGameDataLoader
 {
     private Dictionary<uint, TowerDef> _towerDefs;
     private Dictionary<uint, TowerDefProg> _towerDefProgs;
+    private readonly HashSet<uint> _npcSpawnerTypes = [];
+
+    internal bool OwnsNpcSpawner(uint spawnerType) => _npcSpawnerTypes.Contains(spawnerType);
 
     public void Load(SqliteConnection connection, SqliteConnection connection2)
     {
         _towerDefs = new Dictionary<uint, TowerDef>();
         _towerDefProgs = new Dictionary<uint, TowerDefProg>();
+        _npcSpawnerTypes.Clear();
 
         using (var command = connection.CreateCommand())
         {
@@ -42,6 +46,8 @@ public class TowerDefGameData : Singleton<TowerDefGameData>, IGameDataLoader
                     };
 
                     _towerDefs.Add(template.Id, template);
+                    if (template.TargetNpcSpawnId != 0)
+                        _npcSpawnerTypes.Add(template.TargetNpcSpawnId);
                 }
             }
         }
@@ -56,7 +62,7 @@ public class TowerDefGameData : Singleton<TowerDefGameData>, IGameDataLoader
                 {
                     var towerDefId = reader.GetUInt32("tower_def_id");
                     if (!_towerDefs.TryGetValue(towerDefId, out var towerDef))
-                        return;
+                        continue;
 
                     var template = new TowerDefProg()
                     {
@@ -84,7 +90,7 @@ public class TowerDefGameData : Singleton<TowerDefGameData>, IGameDataLoader
                 {
                     var towerDefProgId = reader.GetUInt32("tower_def_prog_id");
                     if (!_towerDefProgs.TryGetValue(towerDefProgId, out var towerDefProg))
-                        return;
+                        continue;
 
                     var template = new TowerDefProgSpawnTarget()
                     {
@@ -96,6 +102,8 @@ public class TowerDefGameData : Singleton<TowerDefGameData>, IGameDataLoader
                     };
 
                     towerDefProg.SpawnTargets.Add(template);
+                    if (template.SpawnTargetType == "NpcSpawner")
+                        _npcSpawnerTypes.Add(template.SpawnTargetId);
                 }
             }
         }
@@ -110,7 +118,7 @@ public class TowerDefGameData : Singleton<TowerDefGameData>, IGameDataLoader
                 {
                     var towerDefProgId = reader.GetUInt32("tower_def_prog_id");
                     if (!_towerDefProgs.TryGetValue(towerDefProgId, out var towerDefProg))
-                        return;
+                        continue;
 
                     var template = new TowerDefProgKillTarget()
                     {

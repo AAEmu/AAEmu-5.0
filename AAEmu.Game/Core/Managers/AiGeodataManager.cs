@@ -18,6 +18,7 @@ using AAEmu.Game.Models;
 
 using NLog;
 
+using GameWorld = AAEmu.Game.Models.Game.World.World;
 using Point = AAEmu.Game.Models.Game.AI.AStar.Point;
 
 namespace AAEmu.Game.Core.Managers;
@@ -642,30 +643,10 @@ public class AiGeoDataManager : Singleton<AiGeoDataManager>
     #region Static Collision Segment Check
 
     /// <summary>
-    /// Hybrid blocker: checks if a segment between two world positions is blocked by either
-    /// a forbidden area or by runtime static world geometry (walls, buildings, caves).
+    /// Checks the static geometry of the world that owns the movement.
     /// </summary>
-    public bool IsSegmentBlocked(Vector3 start, Vector3 end, float extraRadius = 0f)
-    {
-        // Check static geometry via WorldManager — find a world that has collision loaded
-        var worlds = WorldManager.Instance.GetWorlds();
-        foreach (var world in worlds)
-        {
-            if (world?.Physics?.StaticGeometryIndex == null)
-                continue;
-
-            if (world.Physics.StaticGeometryIndex.GetEntryCountAt(start.X, start.Y) <= 0 &&
-                world.Physics.StaticGeometryIndex.GetEntryCountAt(end.X, end.Y) <= 0)
-                continue;
-
-            if (world.IsStaticCollisionSegmentBlocked(start, end, 8f + extraRadius, out _))
-                return true;
-
-            break;
-        }
-
-        return false;
-    }
+    public bool IsSegmentBlocked(GameWorld world, Vector3 start, Vector3 end, float extraRadius = 0f) =>
+        world?.IsStaticCollisionSegmentBlocked(start, end, 8f + extraRadius, out _) == true;
 
     #endregion
 
@@ -674,20 +655,20 @@ public class AiGeoDataManager : Singleton<AiGeoDataManager>
     /// <summary>
     /// Checks if a point is inside any forbidden zone polygon.
     /// </summary>
-    public bool CheckImpossibleWalk(Vector3 point)
+    public bool CheckImpossibleWalk(GameWorld world, Vector3 point)
     {
-        return CheckImpossibleWalk(point, null, out _);
+        return CheckImpossibleWalk(world, point, null, out _);
     }
 
     /// <summary>
     /// Checks if a point is inside a forbidden zone area, with an optional narrow override for
     /// raised indoor floors where 2D forbidden polygons overlap several vertical layers.
     /// </summary>
-    public bool CheckImpossibleWalk(Vector3 point, float? raisedLayerAnchorHeight, out bool allowedByRaisedIndoorLayer)
+    public bool CheckImpossibleWalk(GameWorld world, Vector3 point, float? raisedLayerAnchorHeight, out bool allowedByRaisedIndoorLayer)
     {
         allowedByRaisedIndoorLayer = false;
 
-        var bai = GetBaiByPos(point);
+        var bai = world?.Template?.GetBaiByPos(point);
         if (bai == null)
             return false;
 
@@ -712,9 +693,10 @@ public class AiGeoDataManager : Singleton<AiGeoDataManager>
     }
 
     /// <summary>
-    /// Checks if a line passes through any forbidden area shape near the start position.
+    /// Finds the nearest intersection with forbidden areas in all regions crossed by the segment.
     /// </summary>
     public bool LinePassesThroughForbiddenArea(
+        GameWorld world,
         Vector3 startNode,
         Vector3 endNode,
         List<string> ignoredShapeNames,
@@ -729,29 +711,38 @@ public class AiGeoDataManager : Singleton<AiGeoDataManager>
         intersectionShape = null;
         var intersectionPointDistanceSq = float.PositiveInfinity;
 
-        var bai = GetBaiByPos(startNode);
-        if (bai == null)
-            return false;
-
-        foreach (var areaMission in bai.AreasMissionReaders)
+        var template = world?.Template;
+        if (template == null) return false;
+        var regions = new AAEmu.Game.Physics.SegmentRegions(startNode, endNode,
+            template.CellX * WorldManager.SECTORS_PER_CELL, template.CellY * WorldManager.SECTORS_PER_CELL);
+        BaseBaiLoader previous = null;
+        while (regions.MoveNext())
         {
-            foreach (var aiShape in EnumerateForbiddenShapesFromReader(areaMission))
+            var (x, y) = regions.Current;
+            var bai = template.GetBaiByPos(new Vector3(x * WorldManager.REGION_SIZE, y * WorldManager.REGION_SIZE, 0));
+            if (bai == null || ReferenceEquals(bai, previous)) continue;
+            previous = bai;
+
+            foreach (var areaMission in bai.AreasMissionReaders)
             {
-                if (ignoredShapeNames != null && ignoredShapeNames.Contains(aiShape.Name))
-                    continue;
-                if (!aiShape.BBoxIntersectsSegment2D(startNode, endNode))
-                    continue;
-
-                if (!LinePassesThroughAiShape(startNode, endNode, aiShape, true, maxHeightOffset, ignoreCorners, out var hitTest, out var hitIndex))
-                    continue;
-
-                var hitDistanceSq = Vector3.DistanceSquared(startNode, hitTest);
-                if (intersectionLinePointStartIndex < 0 || hitDistanceSq < intersectionPointDistanceSq)
+                foreach (var aiShape in EnumerateForbiddenShapesFromReader(areaMission))
                 {
-                    intersectionShape = aiShape;
-                    intersectionPoint = hitTest;
-                    intersectionLinePointStartIndex = hitIndex;
-                    intersectionPointDistanceSq = hitDistanceSq;
+                    if (ignoredShapeNames != null && ignoredShapeNames.Contains(aiShape.Name))
+                        continue;
+                    if (!aiShape.BBoxIntersectsSegment2D(startNode, endNode))
+                        continue;
+
+                    if (!LinePassesThroughAiShape(startNode, endNode, aiShape, true, maxHeightOffset, ignoreCorners, out var hitTest, out var hitIndex))
+                        continue;
+
+                    var hitDistanceSq = Vector3.DistanceSquared(startNode, hitTest);
+                    if (intersectionLinePointStartIndex < 0 || hitDistanceSq < intersectionPointDistanceSq)
+                    {
+                        intersectionShape = aiShape;
+                        intersectionPoint = hitTest;
+                        intersectionLinePointStartIndex = hitIndex;
+                        intersectionPointDistanceSq = hitDistanceSq;
+                    }
                 }
             }
         }
@@ -763,6 +754,7 @@ public class AiGeoDataManager : Singleton<AiGeoDataManager>
     /// Finds a detour waypoint around a forbidden area obstacle.
     /// </summary>
     public bool TryFindLocalDetourWaypoint(
+        GameWorld world,
         Vector3 start,
         Vector3 goal,
         Vector3 obstaclePoint,
@@ -799,9 +791,9 @@ public class AiGeoDataManager : Singleton<AiGeoDataManager>
 
             var rightWaypoint = obstaclePoint + perpendicularRight * dist;
             rightWaypoint.Z = obstaclePoint.Z;
-            if (!CheckImpossibleWalk(rightWaypoint) &&
-                !IsSegmentBlocked(start, rightWaypoint) &&
-                !IsSegmentBlocked(rightWaypoint, goal))
+            if (!CheckImpossibleWalk(world, rightWaypoint) &&
+                !IsSegmentBlocked(world, start, rightWaypoint) &&
+                !IsSegmentBlocked(world, rightWaypoint, goal))
             {
                 detourWaypoint = rightWaypoint;
                 return true;
@@ -809,9 +801,9 @@ public class AiGeoDataManager : Singleton<AiGeoDataManager>
 
             var leftWaypoint = obstaclePoint + perpendicularLeft * dist;
             leftWaypoint.Z = obstaclePoint.Z;
-            if (!CheckImpossibleWalk(leftWaypoint) &&
-                !IsSegmentBlocked(start, leftWaypoint) &&
-                !IsSegmentBlocked(leftWaypoint, goal))
+            if (!CheckImpossibleWalk(world, leftWaypoint) &&
+                !IsSegmentBlocked(world, start, leftWaypoint) &&
+                !IsSegmentBlocked(world, leftWaypoint, goal))
             {
                 detourWaypoint = leftWaypoint;
                 return true;
@@ -826,7 +818,7 @@ public class AiGeoDataManager : Singleton<AiGeoDataManager>
     /// Pathfinding tunable: passing <c>maxNodeSkipCount <= 0</c> disables the smoothing
     /// entirely and returns the raw path as a queue.
     /// </summary>
-    public Queue<Vector3> ReducePath(List<Vector3> foundPath, int maxNodeSkipCount)
+    public Queue<Vector3> ReducePath(GameWorld world, List<Vector3> foundPath, int maxNodeSkipCount)
     {
         var res = new Queue<Vector3>();
 
@@ -848,7 +840,7 @@ public class AiGeoDataManager : Singleton<AiGeoDataManager>
                 if (endNodeIndex >= foundPath.Count)
                     continue;
                 var endNode = foundPath[endNodeIndex];
-                if (!IsSegmentBlocked(startNode, endNode))
+                if (!IsSegmentBlocked(world, startNode, endNode))
                 {
                     res.Enqueue(endNode);
                     startNodeIndex = endNodeIndex;
@@ -861,17 +853,7 @@ public class AiGeoDataManager : Singleton<AiGeoDataManager>
 
     // ---- Private helpers for ForbiddenArea methods ----
 
-    private static Models.CryEngine.Loaders.BaseBaiLoader GetBaiByPos(Vector3 pos)
-    {
-        var worlds = WorldManager.Instance.GetWorlds();
-        foreach (var world in worlds)
-        {
-            var bai = world?.Template?.GetBaiByPos(pos);
-            if (bai != null)
-                return bai;
-        }
-        return null;
-    }
+
 
     private static IEnumerable<AAEmu.Game.Models.CryEngine.Mission.AiShape> EnumerateForbiddenShapesFromReader(
         AAEmu.Game.Models.CryEngine.Readers.AreasMissionReader areaMission)

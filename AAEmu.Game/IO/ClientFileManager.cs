@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.IO;
 using AAEmu.Game.Models;
 using NLog;
@@ -37,7 +37,7 @@ public static class ClientFileManager
         // Source is a directory of unpacked client files ?
         if (Directory.Exists(pathName))
         {
-            var newSource = new ClientSource { SourceType = ClientSourceType.Directory, PathName = pathName };
+            var newSource = new ClientSource { SourceType = ClientSourceType.Directory, PathName = ResolveDirectoryRoot(pathName) };
             if (newSource.Open())
             {
                 sources.Add(newSource);
@@ -65,6 +65,15 @@ public static class ClientFileManager
 
         Logger.Warn($"Client Source not found {pathName}");
         return false;
+    }
+
+    internal static string ResolveDirectoryRoot(string directory)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        // All client paths include the game/ prefix, whether the configured path points to the install or its game folder.
+        return string.Equals(Path.GetFileName(root), "game", StringComparison.OrdinalIgnoreCase) &&
+            (Directory.Exists(Path.Combine(root, "objects")) || Directory.Exists(Path.Combine(root, "worlds")))
+            ? Path.GetDirectoryName(root) ?? root : root;
     }
 
     public static void ClearSources()

@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Drawing;
 using System.IO;
 
 namespace AAEmu.Game.Models.ClientData;
@@ -140,21 +139,12 @@ public class NodeCell
         return Lerp(Lerp(cX0Y0, cX1Y0, tx), Lerp(cX0Y1, cX1Y1, tx), ty);
     }
 
-    private Rectangle FindNearestSignificantPoints(int x, int y)
-    {
-        return new Rectangle(x / nSize, y / nSize, 1, 1);
-    }
-
-    private ushort GetRawHeight(int x, int y)
-    {
-        return RawDataByIndex((ushort)x, (ushort)y);
-    }
-
     private void UpScale()
     {
         if (nSize > 0 && nSize < 33)
         {
-            var sourceScale = nSize / 33f;
+            var sourceSize = nSize;
+            var sourceScale = (sourceSize - 1) / 32f;
             var result = new ushort[33 * 33];
 
             for (var targetX = 0; targetX <= 32; targetX++)
@@ -162,26 +152,26 @@ public class NodeCell
                 {
                     var index = targetX * 33 + targetY;
 
-                    var sourceX = (ushort)Math.Floor(targetX * sourceScale);
-                    var sourceY = (ushort)Math.Floor(targetY * sourceScale);
+                    var sourceX = targetX * sourceScale;
+                    var sourceY = targetY * sourceScale;
+                    var sourceX0 = (int)MathF.Floor(sourceX);
+                    var sourceY0 = (int)MathF.Floor(sourceY);
+                    var sourceX1 = Math.Min(sourceX0 + 1, sourceSize - 1);
+                    var sourceY1 = Math.Min(sourceY0 + 1, sourceSize - 1);
+                    var offX = sourceX - sourceX0;
+                    var offY = sourceY - sourceY0;
 
-                    var nearestRawPoints = FindNearestSignificantPoints(sourceX, sourceY);
-
-                    // Get heights for these points
-                    var rawHeightTL = GetRawHeight(nearestRawPoints.Left, nearestRawPoints.Top);
-                    var rawHeightTR = GetRawHeight(nearestRawPoints.Right, nearestRawPoints.Top);
-                    var rawHeightBL = GetRawHeight(nearestRawPoints.Left, nearestRawPoints.Bottom);
-                    var rawHeightBR = GetRawHeight(nearestRawPoints.Right, nearestRawPoints.Bottom);
-                    // Calculate offset within points
-                    var offX = (targetX * sourceScale) - sourceX;
-                    var offY = (targetY * sourceScale) - sourceY;
+                    var rawHeightTL = RawDataByIndex((ushort)sourceX0, (ushort)sourceY0);
+                    var rawHeightTR = RawDataByIndex((ushort)sourceX1, (ushort)sourceY0);
+                    var rawHeightBL = RawDataByIndex((ushort)sourceX0, (ushort)sourceY1);
+                    var rawHeightBR = RawDataByIndex((ushort)sourceX1, (ushort)sourceY1);
                     var height = Blerp(rawHeightTL, rawHeightTR, rawHeightBL, rawHeightBR, offX, offY);
 
                     result[index] = (ushort)Math.Round(height);
-                    //result[index] = RawDataByIndex(sourceX, sourceY);
                 }
 
             pHMData = result;
+            nSize = 33;
         }
     }
 }

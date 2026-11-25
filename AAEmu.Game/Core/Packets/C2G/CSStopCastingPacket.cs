@@ -1,4 +1,4 @@
-﻿using AAEmu.Commons.Network;
+using AAEmu.Commons.Network;
 using AAEmu.Game.Core.Network.Game;
 using AAEmu.Game.Core.Packets.G2C;
 using AAEmu.Game.Models.Tasks.Skills;
@@ -37,21 +37,10 @@ public class CSStopCastingPacket : GamePacket
             }
         }
 
-        if (Connection.ActiveChar.SkillTask == null || Connection.ActiveChar.SkillTask.Skill.TlId != tlId)
-        {
-            Logger.Warn($"Stop requested, but no skill active? Tl: {tlId}, Pid: {plotTlId}, objId: {objId}, Character: {Connection.ActiveChar.Name}");
+        var task = Connection.ActiveChar.SkillTask;
+        if (task?.Skill == null || task.Skill.TlId != tlId || !task.Cancel())
             return;
-        }
 
-        Connection.ActiveChar.SkillTask.Cancel();
-
-        if (Connection.ActiveChar.SkillTask is EndChannelingTask ect)
-        {
-            Connection.ActiveChar.SkillTask.Skill.Stop(Connection.ActiveChar, ect._channelDoodad);
-        }
-        else
-        {
-            Connection.ActiveChar.SkillTask.Skill.Stop(Connection.ActiveChar);
-        }
+        task.Skill.Stop(Connection.ActiveChar, (task as EndChannelingTask)?._channelDoodad);
     }
 }

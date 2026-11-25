@@ -1211,89 +1211,13 @@ public partial class Npc : Unit
 
     public void MoveTowards(Vector3 other, float distance, byte actorFlags = 4)
     {
-        distance *= MoveSpeedMul; // Apply speed modifier
-        if (distance < 0.01f)
-            return;
-
-        if (Buffs.HasEffectsMatchingCondition(e =>
-                e.Template.Stun
-                || e.Template.Sleep
-                || e.Template.Root
-                || e.Template.Knockdown
-                || e.Template.Fastened)
-            || IsDead)
-        {
-            //Logger.Debug($"{ObjId} @NPC_NAME({TemplateId}); is stuck in place");
-            return;
-        }
-
-        if (Buffs.CheckBuffs(SkillManager.Instance.GetBuffsByTagId((uint)SkillConstants.Shackle)) ||
-            Buffs.CheckBuffs(SkillManager.Instance.GetBuffsByTagId((uint)SkillConstants.Snare)))
-        {
-            return;
-        }
-
-        if ((ActiveSkillController?.State ?? SkillController.SCState.Ended) == SkillController.SCState.Running)
-            return;
-
-        // TODO Take the current coordinates
-        var currentPosition = Transform.Local.ClonePosition();
-
-        var distanceToTarget = MathUtil.CalculateDistance(currentPosition, other, true);
-        // Ensure the distance to the target is not less than 4 units before moving
-        if (distanceToTarget <= 0.1f)
-            return;
-
-        var moveType = (UnitMoveType)MoveType.GetType(MoveTypeEnum.Unit);
-
-        var travelDist = Math.Min(distanceToTarget, distance);
-
-        // TODO: Implement proper use for Transform.World.AddDistanceToFront
-        var (newX, newY, newZ) = World.Transform.PositionAndRotation.AddDistanceToFront(travelDist, distanceToTarget, currentPosition, other);
-        Transform.Local.SetPosition(newX, newY, newZ);
-        // TODO to take the point we're moving to
-        var targetPosition = NpcSpawner.AdjustMovePosition(this);
-        // Anchor the height lookup to the NPC's CURRENT (floor) Z, not the Z interpolated toward
-        // the move target. Roaming/return targets can sit at the surface above a cave; using
-        // the climbing interpolated Z as the reference made the navmesh same-level tolerance
-        // reject the floor and the NPC fly up to that surface target. Current-Z keeps it grounded.
-        targetPosition.Z = GetReferenceHeight(targetPosition.X, targetPosition.Y, currentPosition.Z, Transform.ZoneId);
-
-        Transform.Local.SetPosition(targetPosition);
-
-        var angle = MathUtil.CalculateAngleFrom(targetPosition, other);
-        var (velX, velY) = MathUtil.AddDistanceToFront(4000, 0, 0, (float)angle.DegToRad());
-        Transform.Local.SetRotationDegree(0f, 0f, (float)angle - 90);
-        var (rx, ry, rz) = Transform.Local.ToRollPitchYawSBytesMovement();
-
-        moveType.X = targetPosition.X;
-        moveType.Y = targetPosition.Y;
-        moveType.Z = targetPosition.Z;
-        moveType.VelX = (short)velX;
-        moveType.VelY = (short)velY;
-        //moveType.VelZ = (short)velZ;
-        moveType.RotationX = rx;
-        moveType.RotationY = ry;
-        moveType.RotationZ = rz;
-        moveType.ActorFlags = (ushort)(IsInBattle ? 4 : 5); //actorFlags; // 5-walk, 4-run, 3-stand still
-        moveType.Flags = MoveTypeFlags.Moving | (IsInBattle ? MoveTypeFlags.InCombat : 0); // MoveTypeFlags.Stopping;
-        moveType.DeltaMovement = [0, (sbyte)(IsInBattle ? 127 : 63), 0]; // 127-run, 63-walk
-        moveType.Stance = CurrentGameStance; // COMBAT = 0x0, IDLE = 0x1
-        moveType.Alertness = CurrentAlertness;
-        moveType.Time = (uint)(DateTime.UtcNow - DateTime.UtcNow.Date).TotalMilliseconds;
-
-        CheckMovedPosition(currentPosition);
-        BroadcastPacket(new SCOneUnitMovementPacket(ObjId, moveType), false);
+        _ = MoveTowards(other, distance, IsInBattle ? (byte)4 : (byte)5, 0.1f);
     }
 
     public void LookTowards(Vector3 other, byte flags = 4)
     {
         // TODO Take the current coordinates
         var currentPosition = Transform.Local.ClonePosition();
-        var looksHeightState = Ai?.HeightState;
-        if (looksHeightState == null || !looksHeightState.IsInitialized || looksHeightState.AnchorKind == NpcHeightAnchorKind.Terrain)
-            currentPosition.Z = GetReferenceHeight(currentPosition.X, currentPosition.Y, currentPosition.Z, Transform.ZoneId);
-        Transform.Local.SetPosition(currentPosition);
         var moveType = (UnitMoveType)MoveType.GetType(MoveTypeEnum.Unit);
         var angle = MathUtil.CalculateAngleFrom(currentPosition, other);
         // TODO: Implement Transform.World to do proper movement
@@ -1323,12 +1247,9 @@ public partial class Npc : Unit
 
     public void StopMovement()
     {
+        _walkerBlockedSince = DateTime.MinValue;
         // TODO Take the current coordinates
         var currentPosition = Transform.Local.ClonePosition();
-        var stopHeightState = Ai?.HeightState;
-        if (stopHeightState == null || !stopHeightState.IsInitialized || stopHeightState.AnchorKind == NpcHeightAnchorKind.Terrain)
-            currentPosition.Z = GetReferenceHeight(currentPosition.X, currentPosition.Y, currentPosition.Z, Transform.ZoneId);
-        Transform.Local.SetPosition(currentPosition);
 
         var moveType = (UnitMoveType)MoveType.GetType(MoveTypeEnum.Unit);
         moveType.X = currentPosition.X;
@@ -1440,7 +1361,7 @@ public partial class Npc : Unit
         var rawCount = resList.Count;
 
         // Apply smoothing (configurable, 0 disables).
-        var reducedPath = ParentWorld.Template.GeoData.ReducePath(resList, reduceSkip);
+        var reducedPath = ParentWorld.Template.GeoData.ReducePath(ParentWorld, resList, reduceSkip);
 
         // ------------------------------------------------------------
         // Pathological-path rejection (v3 fix).
@@ -1648,6 +1569,7 @@ public partial class Npc : Unit
 
     public override void Delete()
     {
+        Spawner?.ReleaseClientSlot();
         // Detach AI
         if (Ai != null)
         {

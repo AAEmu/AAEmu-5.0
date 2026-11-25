@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -108,6 +108,9 @@ public class DoodadManager : Singleton<DoodadManager>
         using (var connection2 = SQLite.CreateConnection("Data", "compact.server.table.sqlite3"))
         using (var connection = SQLite.CreateConnection())
         {
+            AAEmu.Game.Physics.Static.ShipDoodadCollision.Instance.SetCatalog(
+                AAEmu.Game.Physics.Static.ShipDoodadModelCatalog.Load(connection));
+
             #region doodad_funcs
 
             Logger.Info("Loading doodad functions ...");
@@ -1558,9 +1561,9 @@ public class DoodadManager : Singleton<DoodadManager>
                         var func = new DoodadFuncItemChanger();
                         func.Id = reader.GetUInt32("id");
                         func.ItemCount = reader.GetInt32("item_count");
-                        func.ItemId = reader.GetInt32("item_id");
+                        func.ItemId = reader.GetUInt32("item_id");
                         func.NextPhase = reader.GetInt32("next_phase", -1) >= 0 ? reader.GetInt32("next_phase") : -1;
-                        func.SkillId = reader.GetInt32("skill_id");
+                        func.SkillId = reader.GetUInt32("skill_id");
 
                         _phaseFuncTemplates["DoodadFuncItemChanger"].Add(func.Id, func);
                     }

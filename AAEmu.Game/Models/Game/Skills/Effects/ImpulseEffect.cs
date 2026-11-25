@@ -1,7 +1,10 @@
-﻿using System;
+using System;
 using System.Numerics;
 
 using AAEmu.Game.Core.Packets;
+using AAEmu.Game.Models.Game.Units.slaves;
+using AAEmu.Game.Physics.Hulls;
+using AAEmu.Game.Core.Managers.World;
 using AAEmu.Game.Core.Packets.G2C;
 using AAEmu.Game.Models.Game.Skills.Templates;
 using AAEmu.Game.Models.Game.Units;
@@ -38,6 +41,12 @@ public class ImpulseEffect : EffectTemplate
 
         if (target is not Unit targetUnit)
             return;
+
+        if (targetUnit is Slave ship && ship.Template?.IsABoat() == true)
+        {
+            var sourcePosition = caster == target ? (Vector3?)null : caster?.Transform.World.Position;
+            WorldManager.Instance.GetWorld(ship.Transform.WorldId)?.Physics?.ApplyImpulse(ship, new HullImpulse(vel, angVel, impulse, angImpulse), sourcePosition);
+        }
 
         targetUnit.BroadcastPacket(new SCImpulseUnitPacket(targetUnit.ObjId, casterObj, vel, angVel, impulse, angImpulse), true);
 

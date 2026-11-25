@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 
 using AAEmu.Game.Models.Game.Skills.Templates;
 using AAEmu.Game.Models.StaticValues;
@@ -7,6 +7,10 @@ namespace AAEmu.Game.Models.Game.Slaves;
 
 public class SlaveTemplate
 {
+    public System.Numerics.Vector3 ObbSize { get; init; }
+    public int Capacity { get; init; }
+    public float AddedShipMassPerUnit { get; init; }
+    public SlaveCollisionDamageDesc CollisionDamage { get; init; }
     public uint Id { get; set; }
     public string Name { get; set; }
     public uint ModelId { get; set; }

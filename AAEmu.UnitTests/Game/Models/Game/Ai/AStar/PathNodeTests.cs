@@ -6,7 +6,7 @@ using AAEmu.Game.Models.Game.AI.AStar;
 using AAEmu.Game.Models.Game.World;
 using AAEmu.Game.Physics;
 
-using Jitter2.LinearMath;
+using AAEmu.Geometry;
 
 using Xunit;
 
@@ -56,10 +56,10 @@ public class PathNodeTests
         var index = new WorldStaticGeometryIndex();
         AddStaticGeometryEntry(index, 0, 0,
             new FakeStaticGeometryEntry(
-                new JBoundingBox(new JVector(4.7f, 0f, 1.7f), new JVector(5.3f, 3f, 2.3f)),
+                new GeometryBounds(new Vector3(4.7f, 0f, 1.7f), new Vector3(5.3f, 3f, 2.3f)),
                 [
-                    new JTriangle(new JVector(5f, 0f, 1.7f), new JVector(5f, 3f, 1.7f), new JVector(5f, 0f, 2.3f)),
-                    new JTriangle(new JVector(5f, 3f, 1.7f), new JVector(5f, 3f, 2.3f), new JVector(5f, 0f, 2.3f))
+                    new CollisionTriangle(new Vector3(5f, 0f, 1.7f), new Vector3(5f, 3f, 1.7f), new Vector3(5f, 0f, 2.3f)),
+                    new CollisionTriangle(new Vector3(5f, 3f, 1.7f), new Vector3(5f, 3f, 2.3f), new Vector3(5f, 0f, 2.3f))
                 ]));
 
         var blocked = index.IsSegmentWallBlocked(
@@ -79,10 +79,10 @@ public class PathNodeTests
         var index = new WorldStaticGeometryIndex();
         AddStaticGeometryEntry(index, 0, 0,
             new FakeStaticGeometryEntry(
-                new JBoundingBox(new JVector(4.7f, 0f, 1.7f), new JVector(5.3f, 3f, 2.3f)),
+                new GeometryBounds(new Vector3(4.7f, 0f, 1.7f), new Vector3(5.3f, 3f, 2.3f)),
                 [
-                    new JTriangle(new JVector(5f, 0f, 1.7f), new JVector(5f, 3f, 1.7f), new JVector(5f, 0f, 2.3f)),
-                    new JTriangle(new JVector(5f, 3f, 1.7f), new JVector(5f, 3f, 2.3f), new JVector(5f, 0f, 2.3f))
+                    new CollisionTriangle(new Vector3(5f, 0f, 1.7f), new Vector3(5f, 3f, 1.7f), new Vector3(5f, 0f, 2.3f)),
+                    new CollisionTriangle(new Vector3(5f, 3f, 1.7f), new Vector3(5f, 3f, 2.3f), new Vector3(5f, 0f, 2.3f))
                 ]));
 
         var blocked = index.IsSegmentWallBlocked(
@@ -111,32 +111,32 @@ public class PathNodeTests
     private static FakeStaticGeometryEntry CreateBoxWallEntry(float minX, float minY, float minZ, float maxX, float maxY, float maxZ)
     {
         return new FakeStaticGeometryEntry(
-            new JBoundingBox(new JVector(minX, minZ, minY), new JVector(maxX, maxZ, maxY)),
+            new GeometryBounds(new Vector3(minX, minZ, minY), new Vector3(maxX, maxZ, maxY)),
             [
-                new JTriangle(new JVector(minX, minZ, minY), new JVector(minX, maxZ, minY), new JVector(minX, minZ, maxY)),
-                new JTriangle(new JVector(minX, maxZ, minY), new JVector(minX, maxZ, maxY), new JVector(minX, minZ, maxY)),
-                new JTriangle(new JVector(maxX, minZ, minY), new JVector(maxX, minZ, maxY), new JVector(maxX, maxZ, minY)),
-                new JTriangle(new JVector(maxX, maxZ, minY), new JVector(maxX, minZ, maxY), new JVector(maxX, maxZ, maxY)),
-                new JTriangle(new JVector(minX, minZ, minY), new JVector(maxX, minZ, minY), new JVector(minX, maxZ, minY)),
-                new JTriangle(new JVector(maxX, minZ, minY), new JVector(maxX, maxZ, minY), new JVector(minX, maxZ, minY)),
-                new JTriangle(new JVector(minX, minZ, maxY), new JVector(minX, maxZ, maxY), new JVector(maxX, minZ, maxY)),
-                new JTriangle(new JVector(maxX, minZ, maxY), new JVector(minX, maxZ, maxY), new JVector(maxX, maxZ, maxY))
+                new CollisionTriangle(new Vector3(minX, minZ, minY), new Vector3(minX, maxZ, minY), new Vector3(minX, minZ, maxY)),
+                new CollisionTriangle(new Vector3(minX, maxZ, minY), new Vector3(minX, maxZ, maxY), new Vector3(minX, minZ, maxY)),
+                new CollisionTriangle(new Vector3(maxX, minZ, minY), new Vector3(maxX, minZ, maxY), new Vector3(maxX, maxZ, minY)),
+                new CollisionTriangle(new Vector3(maxX, maxZ, minY), new Vector3(maxX, minZ, maxY), new Vector3(maxX, maxZ, maxY)),
+                new CollisionTriangle(new Vector3(minX, minZ, minY), new Vector3(maxX, minZ, minY), new Vector3(minX, maxZ, minY)),
+                new CollisionTriangle(new Vector3(maxX, minZ, minY), new Vector3(maxX, maxZ, minY), new Vector3(minX, maxZ, minY)),
+                new CollisionTriangle(new Vector3(minX, minZ, maxY), new Vector3(minX, maxZ, maxY), new Vector3(maxX, minZ, maxY)),
+                new CollisionTriangle(new Vector3(maxX, minZ, maxY), new Vector3(minX, maxZ, maxY), new Vector3(maxX, maxZ, maxY))
             ]);
     }
 
     private sealed class FakeStaticGeometryEntry : IStaticGeometryEntry
     {
-        private readonly List<JTriangle> _triangles;
+        private readonly List<CollisionTriangle> _triangles;
 
-        public FakeStaticGeometryEntry(JBoundingBox worldAabb, List<JTriangle> triangles)
+        public FakeStaticGeometryEntry(GeometryBounds worldAabb, List<CollisionTriangle> triangles)
         {
             WorldAabb = worldAabb;
             _triangles = triangles;
         }
 
-        public JBoundingBox WorldAabb { get; }
+        public GeometryBounds WorldAabb { get; }
 
-        public List<JTriangle> GetTransformedTriangles()
+        public List<CollisionTriangle> GetTransformedTriangles()
         {
             return _triangles;
         }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Linq;
@@ -787,7 +787,10 @@ public class ItemManager : Singleton<ItemManager>
                             ChanceRate = reader.GetUInt32("chance_rate"),
                             ChanceParam = reader.GetUInt32("chance_param"),
                             CooldownSec = reader.GetUInt32("cooldown_sec"),
-                            Finisher = reader.GetBoolean("finisher", true),
+                            Finisher = reader.GetBoolean("finisher", false),
+                            OrUnitReqs = reader.GetBoolean("or_unit_reqs", false),
+                            TriggerSkillId = reader.GetUInt32("trigger_skill_id", 0),
+                            TriggerTagId = reader.GetUInt32("trigger_tag_id", 0),
                             ItemLevelBasedChanceBonus = reader.GetUInt32("item_level_based_chance_bonus"),
                         };
 

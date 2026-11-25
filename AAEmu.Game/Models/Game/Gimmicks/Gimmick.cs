@@ -204,7 +204,8 @@ public class Gimmick : Unit
 
         var deltaTime = (float)delta.TotalSeconds;
         var deltaPosition = Transform.World.Position - LastPos;
-        Vel = deltaPosition * deltaTime;
+        if (MovementHandler is not GimmickMovementElevator { UsesFlowGraph: true })
+            Vel = deltaPosition * deltaTime;
         AngVel = new Vector3(0f, 0f, 0f);
 
         // Time += (uint)delta.Milliseconds;

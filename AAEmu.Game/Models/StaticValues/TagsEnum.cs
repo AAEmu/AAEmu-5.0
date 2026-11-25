@@ -1,4 +1,4 @@
-﻿namespace AAEmu.Game.Models.StaticValues;
+namespace AAEmu.Game.Models.StaticValues;
 
 public enum TagsEnum : uint
 {
@@ -9,6 +9,7 @@ public enum TagsEnum : uint
     Left = 1021, //Sports fishing move left
     Descend = 1022, //Sports fishing move down
     Back = 1023, //Sports fishing run away
+    FishingSkill = 1024,
     Fish = 1025, // Sports Fishing fish
     PlaySong = 1155
 }

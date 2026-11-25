@@ -90,6 +90,18 @@ namespace AAEmu.Game.Models.Game.NavMesh
             return false;
         }
 
+        internal IEnumerable<NavMeshTriangle> GetTrianglesAt(uint zoneId, Vector2 position)
+        {
+            foreach (var entry in _aggregatedCache)
+            {
+                var triangle = entry.Value;
+                if (triangle.ZoneId == zoneId && PointInTriangle2D(position,
+                        new Vector2(triangle.A.X, triangle.A.Y), new Vector2(triangle.B.X, triangle.B.Y),
+                        new Vector2(triangle.C.X, triangle.C.Y)))
+                    yield return triangle;
+            }
+        }
+
         /// <summary>
         /// Gets optimized triangles within radius with bounds checking
         /// </summary>

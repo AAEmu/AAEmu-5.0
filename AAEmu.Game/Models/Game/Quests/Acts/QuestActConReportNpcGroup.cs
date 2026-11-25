@@ -36,7 +36,7 @@ public class QuestActConReportNpcGroup(QuestComponentTemplate parentComponent) :
 
     public override void OnReportNpc(QuestAct questAct, object sender, OnReportNpcArgs args)
     {
-        if (questAct.Id != ActId)
+        if (questAct.Id != ActId || args.QuestId != questAct.QuestComponent.Parent.Parent.TemplateId || questAct.OverrideObjectiveCompleted)
             return;
         if (!QuestManager.Instance.CheckGroupNpc(QuestMonsterGroupId, args.NpcId))
             return;

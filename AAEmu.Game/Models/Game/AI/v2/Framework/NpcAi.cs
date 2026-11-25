@@ -7,6 +7,9 @@ using System.Threading;
 using System.Threading.Tasks;
 
 using AAEmu.Game.Core.Managers;
+using AAEmu.Game.Core.Managers.Bots.Navigation;
+using AAEmu.Game.Models;
+using AAEmu.Game.IO;
 using AAEmu.Game.Core.Managers.World;
 using AAEmu.Game.Models.Game.AI.AStar;
 using AAEmu.Game.Models.Game.AI.v2.Behaviors.Common;
@@ -47,6 +50,25 @@ namespace AAEmu.Game.Models.Game.AI.v2.Framework
         public AiParams Param { get; set; }
         public NpcHeightState HeightState { get; } = new();
         public PathNode PathNode { get; set; }
+        private readonly NpcNavigation _navigation = new();
+
+        internal NpcRouteStep NextRouteStep(NpcRouteKind kind, uint targetId, Vector3 goal, out Vector3 waypoint)
+        {
+            waypoint = goal;
+            var world = Owner?.ParentWorld;
+            var settings = AppConfiguration.Instance.World?.Pathing;
+            if (world?.Template == null || Owner.CanFly || Owner.IsUnderWater || settings?.Enabled == false
+                || (ClientFileManager.Sources.Count == 0 && string.IsNullOrWhiteSpace(BotNavigationConfig.Current.WorldsFolder)))
+                return NpcRouteStep.Legacy;
+            WorldNavWater.Instance.Register(world.Template, world.Water);
+            return _navigation.Next(NavPlanQueue.Instance, Owner.ObjId, world, kind, targetId,
+                Owner.Transform.World.Position, goal, Environment.TickCount64, settings?.WaypointReachTolerance ?? 0.9f,
+                settings?.RepathTargetMovedDistance ?? 2.5f, settings?.RepathCooldownMs ?? 350,
+                Owner.UsesGroundSurface, out waypoint);
+        }
+
+        internal void ReportRouteStuck(NpcRouteKind kind, uint targetId) =>
+            _navigation.ReportStuck(kind, targetId, Environment.TickCount64);
 
         #region AI Commands Management
         /// <summary>
@@ -148,6 +170,7 @@ namespace AAEmu.Game.Models.Game.AI.v2.Framework
 
             Logger.Trace($"NPC {Owner.TemplateId}:{Owner.ObjId} transitioning from {_currentBehavior?.GetType().Name ?? "none"} to {behavior?.GetType().Name ?? "none"}");
             _currentBehavior?.Exit();
+            _navigation.Clear();
             _currentBehavior = behavior;
             _currentBehavior?.Enter();
         }
@@ -208,6 +231,10 @@ namespace AAEmu.Game.Models.Game.AI.v2.Framework
 
         private void ProcessTick(TimeSpan delta)
         {
+            if (HeightState.PendingSpawnPosition.HasValue &&
+                NpcHeightResolver.ReconcileSpawnHeight(Owner, Owner.ParentWorld, Environment.TickCount64))
+                Owner.StopMovement();
+
             _currentBehavior?.Tick(delta);
 
             if (Owner.AggroTable == null || Owner.AggroTable.Count == 0)

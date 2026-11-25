@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 using AAEmu.Game.Core.Packets.G2C;
 using AAEmu.Game.Models.Game.Char;
@@ -23,25 +23,11 @@ public class ResetCooldown : SpecialEffectAction
         int value3,
         int value4, int value5, int value6, int value7)
     {
-        // TODO ...
-        if (caster is Character) { Logger.Debug("Special effects: ResetCooldown skillId {0}, tagId {1}, gcd {2}, value4 {3}", value1, value2, value3, value4); }
-
-        uint skillId = (uint)value1;
-        uint tagId = (uint)value2;
-        bool gcd = value3 == 1;
-        if (caster is Character character)
-        {
-            if (value1 != 0)
-            {
-                character.ResetSkillCooldown(skillId, gcd);
-            }
-            if (value2 != 0)
-            {
-                //unsure if this works..Might need to reset each skill individually
-                character.SendPacket(new SCSkillCooldownResetPacket(character, 0, tagId, gcd));
-            }
-        }
-
-        //Maybe do this for NPC's ?
+        if (caster is not Unit unit) return;
+        ReduceCooldown.ApplyToSelection(unit, value1, value2, value4 != 0, value5 != 0, value6 != 0, 0, 100);
+        if (value3 != 0) unit.GlobalCooldown = DateTime.MinValue;
+        if (unit is Character character)
+            character.SendPacket(new SCSkillCooldownResetPacket(character, (uint)Math.Max(0, value1),
+                (uint)Math.Max(0, value2), value3 != 0, value4 != 0, value5 != 0, value6 != 0));
     }
 }

@@ -7,5 +7,6 @@ public enum BuffStackRule
     ChargeExtend = 3,
     Multiple = 4,
     Extend = 5,
-    Independent = 6
+    Independent = 6,
+    MultipleDecreaseOne = 7
 }

@@ -50,6 +50,8 @@ public class PlotTree
                 var node = item.node;
                 if (state.IsChanneling && state.ChannelingFinishRequested())
                 {
+                    if (node.ParentNextEvent?.Channeling == true && executeQueue.Count > 0)
+                        FlushExecutionQueue(executeQueue, state);
                     HandleChannelingFinish(node, state, queue, item);
                     lastEvent = 0;
                     continue;
@@ -79,6 +81,11 @@ public class PlotTree
                         continue;
                     }
 
+                    if (executeQueue.Count > 0 && ReadsCombatResult(node.Event))
+                        FlushExecutionQueue(executeQueue, state);
+                    if (executeQueue.Count == 0)
+                        item.targetInfo.InheritCombatHits();
+
                     item.targetInfo.UpdateTargetInfo(node.Event, state);
 
                     if (item.targetInfo.Target == null)
@@ -99,13 +106,13 @@ public class PlotTree
                             {
                                 foreach (var target in item.targetInfo.EffectedTargets)
                                 {
-                                    var targetInfo = new PlotTargetInfo(item.targetInfo.Source, target);
+                                    var targetInfo = new PlotTargetInfo(item.targetInfo.Source, target, item.targetInfo);
                                     queue.Enqueue((child, now.AddMilliseconds(child.ComputeDelayMs(state, targetInfo)), targetInfo));
                                 }
                             }
                             else
                             {
-                                var targetInfo = new PlotTargetInfo(item.targetInfo.Source, item.targetInfo.Target);
+                                var targetInfo = new PlotTargetInfo(item.targetInfo.Source, item.targetInfo.Target, item.targetInfo);
                                 queue.Enqueue((child, now.AddMilliseconds(child.ComputeDelayMs(state, targetInfo)), targetInfo));
                             }
                         }
@@ -119,8 +126,10 @@ public class PlotTree
 
                 if (queue.Count > 0)
                 {
-                    var delay = (int)queue.Min(o => (o.timestamp - DateTime.UtcNow).TotalMilliseconds);
-                    delay = Math.Max(delay, 0);
+                    var first = DateTime.MaxValue;
+                    foreach (var pending in queue)
+                        if (pending.timestamp < first) first = pending.timestamp;
+                    var delay = (first - DateTime.UtcNow).TotalMilliseconds;
 
                     // await Task.Delay(delay).ConfigureAwait(false);
                     if (delay > 0)
@@ -136,6 +145,7 @@ public class PlotTree
         }
         catch (Exception e)
         {
+            state.RequestCancellation();
             Logger.Error($"Main Loop Error: {e.Message}\n {e.StackTrace}");
         }
 
@@ -188,14 +198,14 @@ public class PlotTree
                     {
                         foreach (var target in item.targetInfo.EffectedTargets)
                         {
-                            var targetInfo = new PlotTargetInfo(item.targetInfo.Source, target);
+                            var targetInfo = new PlotTargetInfo(item.targetInfo.Source, target, item.targetInfo);
                             queue.Enqueue((child, DateTime.UtcNow, targetInfo));
                             queuedNodeIds.Add(child.Event.Id); // Mark this node as queued
                         }
                     }
                     else
                     {
-                        var targetInfo = new PlotTargetInfo(item.targetInfo.Source, item.targetInfo.Target);
+                        var targetInfo = new PlotTargetInfo(item.targetInfo.Source, item.targetInfo.Target, item.targetInfo);
                         queue.Enqueue((child, DateTime.UtcNow, targetInfo));
                         queuedNodeIds.Add(child.Event.Id); // Mark this node as queued
                     }
@@ -210,6 +220,16 @@ public class PlotTree
         {
             //Logger.Debug($"Plot {PlotId}: No channeling node to transition to.");
         }
+    }
+
+    private static bool ReadsCombatResult(PlotEventTemplate plotEvent)
+    {
+        foreach (var condition in plotEvent.Conditions)
+        {
+            if (condition.Condition?.Kind == PlotConditionType.CombatDiceResult)
+                return true;
+        }
+        return false;
     }
 
     private static void FlushExecutionQueue(Queue<(PlotNode node, PlotTargetInfo targetInfo)> executeQueue, PlotState state)
@@ -238,7 +258,8 @@ public class PlotTree
         state.Caster?.BroadcastPacket(new SCPlotEndedPacket(state.ActiveSkill.TlId), true);
         EndPlotChannel(state);
 
-        state.Caster?.Cooldowns.AddCooldown(state.ActiveSkill.Template.Id, (uint)state.ActiveSkill.Template.CooldownTime);
+        if (state.ActiveSkill.Template.PlotOnly && !state.CancellationRequested())
+            state.ActiveSkill.ArmCooldown(state.Caster);
 
         if (state.Caster is Character { IgnoreSkillCooldowns: true } character)
             character.ResetSkillCooldown(state.ActiveSkill.Template.Id, false);
@@ -248,12 +269,12 @@ public class PlotTree
         if (state.CancellationRequested())
             state.Caster?.Events.OnChannelingCancel(state.ActiveSkill, new OnChannelingCancelArgs());
 
-        SkillTlIdManager.ReleaseId(state.ActiveSkill.TlId);
-        state.ActiveSkill.TlId = 0;
-
-        state.Caster?.OnSkillEnd(state.ActiveSkill);
-        state.ActiveSkill.Callback?.Invoke();
-        if (state.Caster?.ActivePlotState == state)
-            state.Caster.ActivePlotState = null;
+        state.ActiveSkill.ReleaseTimeline(plot: true);
+        if (state.ActiveSkill.Template.PlotOnly)
+        {
+            state.Caster?.OnSkillEnd(state.ActiveSkill);
+            state.ActiveSkill.Callback?.Invoke();
+        }
+        state.Caster?.FinishPlot(state);
     }
 }

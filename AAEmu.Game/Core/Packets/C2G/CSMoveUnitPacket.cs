@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -124,19 +124,14 @@ public class CSMoveUnitPacket : GamePacket
         {
             case ShipRequestMoveType srmt:
                 {
-                    // TODO: Validate if we are in the driver seat
-                    // We are controlling a ship
-                    // Logger.Debug("ShipRequestMoveType - Throttle: {0} - Steering {1}", srmt.Throttle, srmt.Steering);
-                    if (targetUnit is not Slave ship)
+                    if (targetUnit is not Slave ship || ship.Template?.IsABoat() != true ||
+                        !ship.AttachedCharacters.TryGetValue(AttachPointKind.Driver, out var helmsman) || helmsman != character)
                         return;
 
-                    // lighthouse ezi's
                     CheckProximityAndApplyBuff(character);
-
-                    // TODO: Validate if targetUnit is actually a ship
-
                     ship.ThrottleRequest = srmt.Throttle;
                     ship.SteeringRequest = srmt.Steering;
+                    WorldManager.Instance.GetWorld(ship.Transform.WorldId)?.Physics?.SetHelm(ship, srmt.Throttle, srmt.Steering);
 
                     // Make sure driver is attached to the ship
                     character.Transform.Parent = ship.Transform;

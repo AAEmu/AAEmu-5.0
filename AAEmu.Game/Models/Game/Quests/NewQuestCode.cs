@@ -1,9 +1,10 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 
 using AAEmu.Game.Core.Packets.G2C;
 using AAEmu.Game.Models.Game.Items.Actions;
+using AAEmu.Game.Models.Game.Quests.Acts;
 using AAEmu.Game.Models.Game.Quests.Static;
 using AAEmu.Game.Models.Game.Units;
 
@@ -170,6 +171,24 @@ public partial class Quest
     }
 
     #endregion Framework
+
+    internal bool CanReportWithoutTarget()
+    {
+        if (Step is not (QuestComponentKind.Progress or QuestComponentKind.Ready))
+            return false;
+        var minimum = Template.LetItDone ? QuestObjectiveStatus.CanEarlyComplete : QuestObjectiveStatus.QuestComplete;
+        if (GetQuestObjectiveStatus() < minimum)
+            return false;
+        if (!QuestSteps.TryGetValue(QuestComponentKind.Ready, out var ready))
+            return true;
+        foreach (var component in ready.Components.Values)
+        {
+            foreach (var act in component.Acts)
+                if (act.Template is QuestActConReportDoodad or QuestActConReportNpc or QuestActConReportNpcGroup)
+                    return false;
+        }
+        return true;
+    }
 
     /// <summary>
     /// Changes the current Step of the quest, and takes care of the event handlers

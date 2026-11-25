@@ -7,9 +7,22 @@ namespace AAEmu.Game.Models.Game.Gimmicks;
 public class GimmickMovementElevator(Gimmick owner) : GimmickMovementHandler(owner)
 #pragma warning restore CS9107 // Parameter is captured into the state of the enclosing type and its value is also passed to the base constructor. The value might be captured by the base class as well.
 {
+    private readonly LiftRunner _lift = owner.Spawner.LiftGraph is { } graph
+        ? new LiftRunner(graph, owner.Transform.World.Position, owner.Spawner.LiftOrigin)
+        : null;
+    internal bool UsesFlowGraph => _lift != null;
+
     public override void Tick(TimeSpan delta)
     {
         base.Tick(delta);
+        if (_lift != null)
+        {
+            _lift.AdvanceTo(owner.TotalLifeTime.TotalSeconds);
+            owner.Transform.Local.SetPosition((float)_lift.X, (float)_lift.Y, _lift.Z);
+            owner.Vel = _lift.Velocity;
+            owner.IsMoving = _lift.Velocity != Vector3.Zero;
+            return;
+        }
 
         var deltaTime = (float)delta.TotalSeconds;
         const float MaxVelocity = 4.5f;
@@ -48,6 +61,8 @@ public class GimmickMovementElevator(Gimmick owner) : GimmickMovementHandler(own
 
     public override void AfterMove(TimeSpan delta, Vector3 deltaPosition)
     {
+        if (_lift != null)
+            return;
         base.AfterMove(delta, deltaPosition);
         if (owner.IsMoving)
         {

@@ -1,860 +1,530 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Numerics;
-using System.Threading;
 using AAEmu.Game.Core.Packets.G2C;
+using AAEmu.Game.Models.Game.Units.slaves;
+using WorldInstance = AAEmu.Game.Models.Game.World.World;
 using AAEmu.Game.Models;
-using AAEmu.Game.Models.Game.DoodadObj.Static;
+using AAEmu.Game.Models.Game;
+using AAEmu.Game.Models.Game.Char;
 using AAEmu.Game.Models.Game.Models;
 using AAEmu.Game.Models.Game.Skills.SkillControllers;
+using AAEmu.Game.Models.Game.Units;
 using AAEmu.Game.Models.Game.Units.Movements;
-using AAEmu.Game.Models.Game.Units.slaves;
+using AAEmu.Game.Models.Game.DoodadObj.Static;
+using AAEmu.Game.Models.Game.Slaves;
+using AAEmu.Game.Models.Game.World;
+using AAEmu.Game.Models.Game.World.Transform;
 using AAEmu.Game.Physics;
-using AAEmu.Game.Physics.Forces;
-using AAEmu.Game.Physics.Util;
-using AAEmu.Game.Utils;
-
-using Jitter2.Dynamics;
-using Jitter2.LinearMath;
-
+using AAEmu.Game.Physics.Hulls;
+using AAEmu.Game.Physics.Static;
+using AAEmu.Geometry;
 using NLog;
 
-using InstanceWorld = AAEmu.Game.Models.Game.World.World;
+namespace AAEmu.Game.Core.Managers.World;
 
-namespace AAEmu.Game.Core.Managers.World
+/// <summary>In-process ArcheageZones simulation. Domain commands enter a single simulation thread; only 5.0.7.0 client packets leave it.</summary>
+public sealed class PhysicsManager : IDisposable
 {
-    // ReSharper disable HollowTypeName
-    public class PhysicsManager : IDisposable
+    private static readonly Logger Logger = LogManager.GetCurrentClassLogger();
+    private readonly ConcurrentQueue<Action<long>> _commands = new();
+    private readonly Dictionary<uint, Ship> _ships = [];
+    private readonly HashSet<uint> _aboard = [];
+    private readonly List<Transform> _attachmentChildren = [];
+    private readonly HashSet<uint> _suspended = [];
+    private readonly HashSet<uint> _waitingForGeometry = [];
+    private readonly Dictionary<uint, Task<ShipHullGeometry>> _pendingHullGeometry = [];
+    private readonly List<uint> _active = [];
+    private readonly List<Slave> _snapshot = [];
+    private readonly HullCollisionReporter _collisionReporter = new();
+    private readonly HashSet<uint> _prefetchedZones = [];
+    private readonly HashSet<uint> _checkedZones = [];
+    private readonly List<uint> _prefetchOrder = [];
+    private readonly List<Vector2> _prefetchPositions = [];
+    private readonly object _tickLock = new();
+    private readonly object _lifetimeLock = new();
+    private readonly Func<uint, float> _mass;
+    private readonly Func<uint, bool> _prefetchZone;
+    private readonly Func<uint, bool> _zoneReady;
+    private readonly Action<uint, HullCollisionWindow, float> _reportCollision;
+    private readonly ShipHullGeometryResolver _hullGeometry;
+    public WorldStaticGeometryIndex StaticGeometryIndex { get; private set; } = new();
+    public float TargetPhysicsTps { get; set; } = AppConfiguration.Instance?.World?.TargetPhysicsTps ?? 25f;
+    private IHullPhysics _hulls;
+    private Func<float, float, float?> _terrain;
+    private Func<float, float, StaticCollision> _geometryAt;
+    private readonly Dictionary<uint, ZoneCollision> _tickZones = [];
+    private readonly Dictionary<uint, StaticCollision> _tickBrushes = [];
+
+    private volatile Thread _thread;
+    private volatile bool _running;
+    private volatile bool _disposed;
+    private long _previousTick = -1;
+    private long _tickVersion;
+    private long _lastPrefetch = -1;
+    private int _prefetchCursor;
+
+    public PhysicsManager(IHullPhysics hulls = null, ShipHullGeometryResolver hullGeometry = null)
     {
-        private static Logger Logger { get; } = LogManager.GetCurrentClassLogger();
-        private int _disposed;
-        public InstanceWorld SimulationWorld { get; set; }
+        _hulls = hulls;
+        _hullGeometry = hullGeometry ?? ShipHullGeometryResolver.Instance;
+        _mass = id => _ships.TryGetValue(id, out var ship) ? ship.ReportMass : 1f;
+        _prefetchZone = CollectPrefetchZone;
+        _zoneReady = IsZoneReady;
+        _reportCollision = ReportCollision;
+    }
 
-        /// <summary>
-        /// Static spatial index over all brush/voxel geometry loaded from object.dat cells.
-        /// Used for NPC floor-height raycasting and wall-segment collision checks.
-        /// </summary>
-        public WorldStaticGeometryIndex StaticGeometryIndex { get; } = new();
+    public WorldInstance SimulationWorld { get; set; }
+    public int ShipCount { get { lock (_tickLock) return _ships.Count; } }
 
-        private const float DefaultWaterLevel = 100f;
+    public void Initialize()
+    {
+        _terrain ??= (x, y) => SimulationWorld.Template.TryGetHeight(x, y, out var height) ? height : null;
+        _geometryAt ??= (x, y) => BrushesForZone(SimulationWorld.Template.GetZoneKey(x, y));
+        if (SimulationWorld.Template != null)
+            StaticGeometryIndex = SimulationWorld.Template.StaticGeometryIndex;
+        _hulls ??= new FittedHullPhysics(ZoneCollision, doodads: _ => ShipDoodadCollision.Instance.Current(SimulationWorld.Id),
+            isDead: id => _ships.TryGetValue(id, out var ship) && ship.Unit.Hp <= 0, useAuthoredDrive: true,
+            isWaterAt: point => SimulationWorld.IsWater(point, out _));
+    }
 
-        /// <summary>
-        /// Target physics ticks per second. 25 TPS matches the reference implementation.
-        /// </summary>
-        public float TargetPhysicsTps { get; set; } = AppConfiguration.Instance.World.TargetPhysicsTps;
-        private float TargetPhysicsTickTime => 1f / TargetPhysicsTps;
-        internal Thread _thread;
+    private StaticCollision BrushesForZone(uint zoneKey)
+    {
+        if (zoneKey == 0 || SimulationWorld.StaticGeometry == null) return StaticCollision.Empty;
+        if (!_tickBrushes.TryGetValue(zoneKey, out var brushes))
+            _tickBrushes[zoneKey] = brushes = SimulationWorld.StaticGeometry.GetZone(SimulationWorld.Template, zoneKey);
+        return brushes;
+    }
 
-        internal Jitter2.World _physWorld;
-        internal Buoyancy _buoyancy;
-        public bool ThreadRunning { get; set; }
-
-        private readonly Dictionary<uint, ShipController> _shipControllers = new();
-
-        /// <summary>Physics-thread loop counter for throttling water/land cache refresh.</summary>
-        private ulong _physicsLoopIndex;
-
-        /// <summary>Last loop index and XY at which water/terrain cache was rebuilt (per ship slave id).</summary>
-        private readonly Dictionary<uint, (ulong Loop, Vector2 Xy)> _waterLandCacheStamp = new();
-
-        private readonly ConcurrentQueue<Action> _pendingActions = new();
-        private readonly Lock _worldLock = new();
-        private readonly List<RigidBody> _bodies = [];
-
-        // Ship interaction resolvers
-        private readonly ShipShoreInteraction _shipShore = new();
-        private readonly ShipShipInteraction _shipShip = new();
-        private readonly ShipCliffInteraction _shipCliff = new();
-        private readonly ShipDoodadInteraction _shipDoodad = new();
-        private readonly ShipStaticBarrierInteraction _shipBarrier = new();
-
-        public void Initialize()
+    private ZoneCollision ZoneCollision(uint zoneKey)
+    {
+        if (_tickZones.TryGetValue(zoneKey, out var zone)) return zone;
+        // BAI barriers are per instance. The placement index supplies the brushes touched by each hull ray.
+        var barriers = SimulationWorld.ShipStaticBarriers;
+        var collision = StaticCollision.Empty;
+        if (barriers != null)
         {
-            if (SimulationWorld == null)
-            {
-                Logger.Error("SimulationWorld is null, cannot initialize PhysicsManager");
-                return;
-            }
-
-            _physWorld = new Jitter2.World();
-            _physWorld.Gravity = new JVector(0, -9.81f, 0);
-
-            _buoyancy = new Buoyancy(_physWorld);
-            _buoyancy.FluidBox = new JBoundingBox(
-                new JVector(0, 0, 0), // Bottom
-                new JVector(SimulationWorld.CellX * WorldManager.CELL_SIZE, SimulationWorld.OceanLevel, SimulationWorld.CellY * WorldManager.CELL_SIZE) // Surface
-            );
-            _buoyancy.UseOwnFluidArea(CustomWater);
-
-            Logger.Info($"PhysicsManager {SimulationWorld.Name} initialized.");
+            lock (SimulationWorld.ShipStaticBarriersMutationLock)
+                collision = barriers.GetCollision(zoneKey);
         }
+        zone = new ZoneCollision(_terrain, BrushesForZone(zoneKey), SimulationWorld.OceanLevel)
+            { StaticAt = _geometryAt, Regions = SimulationWorld.Template.ZoneKeyByRegions, Barriers = collision };
+        _tickZones.Add(zoneKey, zone);
+        return zone;
+    }
 
-        /// <summary>Used heightmap tester, saved so it can be edited later.</summary>
-        private HeightmapTester WorldHeightMapTester { get; set; }
+    private bool CollectPrefetchZone(uint zoneKey) { _prefetchOrder.Add(zoneKey); return true; }
 
-        public void InitializeTerrain()
+    private bool IsZoneReady(uint zoneKey)
+    {
+        var geometry = SimulationWorld.StaticGeometry;
+        var template = SimulationWorld.Template;
+        return geometry == null || template.XmlWorldZones == null || !template.XmlWorldZones.ContainsKey(zoneKey)
+            || geometry.IsZoneReady(template, zoneKey);
+    }
+
+    private bool CollisionReady(Vector2 position)
+    {
+        var zones = SimulationWorld.Template.ZoneKeyByRegions;
+        if (zones == null || SimulationWorld.StaticGeometry == null) return true;
+        _checkedZones.Clear();
+        return HullZonePrefetch.Visit(zones, position, _checkedZones, _zoneReady);
+    }
+
+    private void PrefetchNearby(long nowMs)
+    {
+        var zones = SimulationWorld.Template.ZoneKeyByRegions;
+        if (_prefetchPositions.Count == 0 && _prefetchedZones.Count == 0) return;
+        if (_lastPrefetch >= 0 && nowMs - _lastPrefetch < 1000 && _prefetchPositions.Count != 0) return;
+        _lastPrefetch = nowMs;
+        _prefetchedZones.Clear();
+        _prefetchOrder.Clear();
+        if (zones != null && _prefetchPositions.Count != 0)
         {
-            if (SimulationWorld?.Template == null)
-            {
-                Logger.Warn("PhysicsManager: no world template, skipping terrain init.");
-                return;
-            }
+            var start = _prefetchCursor % _prefetchPositions.Count;
+            _prefetchCursor = (start + 1) % _prefetchPositions.Count;
+            for (var i = 0; i < _prefetchPositions.Count; i++)
+                HullZonePrefetch.Visit(zones, _prefetchPositions[(start + i) % _prefetchPositions.Count], _prefetchedZones, _prefetchZone);
+        }
+        var geometry = SimulationWorld.StaticGeometry;
+        if (geometry == null) return;
+        geometry.SetRetainedZones(this, SimulationWorld.Template, _prefetchedZones);
+        foreach (var zone in _prefetchOrder)
+            if (!geometry.TryPrefetchZone(SimulationWorld.Template, zone)) break;
+    }
 
-            Logger.Debug($"PhysicsManager {SimulationWorld.Name} initializing terrain.");
-            try
+    public void AddShip(Slave slave) => AddShip(slave, ModelManager.Instance.GetShipModel(slave.ModelId));
+
+    public void AddShip(Slave slave, ShipModel model)
+    {
+        ArgumentNullException.ThrowIfNull(slave);
+        if (model == null || !float.IsFinite(model.Mass) || model.Mass <= 0f)
+        {
+            Logger.Warn("Invalid hull model for ship {0}", slave.ObjId);
+            return;
+        }
+        var seed = new ShipMoveType();
+        seed.UseSlaveBase(slave);
+        (seed.RotationX, seed.RotationY, seed.RotationZ) = HullBody.ShortsFromQuaternion(slave.Transform.World.ToQuaternion());
+        Enqueue(now =>
+        {
+            if (_ships.TryGetValue(slave.ObjId, out var replaced))
             {
-                var dataX = SimulationWorld.CellX * WorldManager.CELL_HMAP_RESOLUTION;
-                var dataZ = SimulationWorld.CellY * WorldManager.CELL_HMAP_RESOLUTION;
-                var hmapTerrain = new float[dataX, dataZ];
-                var cellCountMax = SimulationWorld.CellX * SimulationWorld.CellY * 1f;
-                var cellCount = 0;
-                for (var cellY = 0; cellY < SimulationWorld.CellY; cellY++)
+                replaced.Unit.PhysicsState = null;
+                _suspended.Remove(slave.ObjId);
+                _hulls.Remove(slave.ObjId);
+                _collisionReporter.Remove(slave.ObjId);
+            }
+            slave.ShipModel = model;
+            _ships[slave.ObjId] = new Ship(slave, model.Mass);
+            _hulls.Add(slave.ObjId, slave.Transform.ZoneId, model, model.Mass, slave.Template?.ObbSize * slave.Scale ?? Vector3.Zero);
+            _hulls.SetWorld(slave.ObjId, (int)SimulationWorld.Id);
+            _pendingHullGeometry.Remove(slave.ObjId);
+            if (!string.IsNullOrWhiteSpace(model.Normal) ||
+                (model.TubeRadius != 0f && model.TubeLength != 0f && model.TubeOffsetZ != 0f))
+                _pendingHullGeometry[slave.ObjId] = _hullGeometry.ResolveAsync(model.Normal ?? string.Empty, model.TubeRadius, model.TubeLength, model.TubeOffsetZ);
+            var surface = SimulationWorld.GetWaterSurface(slave.Transform.World.Position, out _);
+            _hulls.Seed(slave.ObjId, seed, surface > 0f ? surface : SimulationWorld.Template.OceanLevel, now);
+            _hulls.Activate(slave.ObjId, now);
+            _waitingForGeometry.Add(slave.ObjId);
+            _hulls.SetHeld(slave.ObjId, true, now);
+            slave.PhysicsState = new ShipPhysicsState(_hulls.Pose(slave.ObjId));
+        });
+    }
+
+    public void RemoveShip(Slave slave)
+    {
+        if (slave == null) return;
+        Enqueue(_ =>
+        {
+            if (!_ships.TryGetValue(slave.ObjId, out var current) || !ReferenceEquals(current.Unit, slave)) return;
+            _hulls.Remove(slave.ObjId);
+            _ships.Remove(slave.ObjId);
+            _suspended.Remove(slave.ObjId);
+            _waitingForGeometry.Remove(slave.ObjId);
+            _pendingHullGeometry.Remove(slave.ObjId);
+            _collisionReporter.Remove(slave.ObjId);
+            slave.PhysicsState = null;
+        });
+    }
+
+    public void SetHelm(Slave slave, sbyte throttle, sbyte steering)
+    {
+        var now = Environment.TickCount64;
+        Enqueue(_ =>
+        {
+            if (_ships.TryGetValue(slave.ObjId, out var current) && ReferenceEquals(current.Unit, slave))
+                _hulls.SetHelm(slave.ObjId, Math.Clamp(throttle / 127f, -1f, 1f), Math.Clamp(steering / 127f, -1f, 1f), now);
+        });
+    }
+
+    public void ApplyImpulse(Slave slave, HullImpulse impulse, Vector3? source = null) => Enqueue(now =>
+    {
+        if (!_ships.TryGetValue(slave.ObjId, out var ship) || !ReferenceEquals(ship.Unit, slave)) return;
+        UpdateShipMass(ship, now);
+        _hulls.ApplyImpulse(slave.ObjId, impulse, source);
+    });
+
+    public void Explode(HullExplosion blast) => Enqueue(now =>
+    {
+        foreach (var ship in _ships.Values)
+            UpdateShipMass(ship, now);
+        _hulls.Explode(blast);
+    });
+
+    private void Enqueue(Action<long> command)
+    {
+        lock (_lifetimeLock)
+        {
+            if (!_disposed) _commands.Enqueue(command);
+        }
+    }
+
+    /// <summary>Deterministic simulation boundary, also used by tests without starting a worker.</summary>
+    public void Tick(long nowMs)
+    {
+        lock (_tickLock)
+        {
+            if (_disposed) return;
+            _tickVersion++;
+            while (_commands.TryDequeue(out var command))
+            {
+                try { command(nowMs); }
+                catch (Exception ex) { Logger.Error(ex, "Hull command failed in world {0}", SimulationWorld.Id); }
+            }
+            _active.Clear();
+            _snapshot.Clear();
+            _prefetchPositions.Clear();
+            var dt = _previousTick < 0 ? 0f : Math.Clamp((nowMs - _previousTick) / 1000f, 0f, 0.25f);
+            _previousTick = nowMs;
+            var utcNow = DateTime.UtcNow;
+            foreach (var entry in _ships.Values)
+            {
+                var ship = entry.Unit;
+                try
                 {
-                    for (var cellX = 0; cellX < SimulationWorld.CellX; cellX++)
+                    if (ship.Transform.WorldId != SimulationWorld.Id) continue;
+                    UpdateShipMass(entry, nowMs);
+                    var shipPosition = ship.Transform.World.Position;
+                    _prefetchPositions.Add(new Vector2(shipPosition.X, shipPosition.Y));
+                    var id = ship.ObjId;
+                    if (_pendingHullGeometry.TryGetValue(id, out var geometryLoad) && geometryLoad.IsCompleted)
                     {
-                        cellCount++;
-                        var cell = SimulationWorld.Template.Cells[cellX, cellY];
-                        if (cell == null || !cell.Loaded)
-                            continue;
-                        for (var inX = 0; inX < WorldManager.CELL_HMAP_RESOLUTION; inX++)
-                            for (var inY = 0; inY < WorldManager.CELL_HMAP_RESOLUTION; inY++)
-                            {
-                                var x = cellX * WorldManager.CELL_HMAP_RESOLUTION + inX;
-                                var y = cellY * WorldManager.CELL_HMAP_RESOLUTION + inY;
-                                hmapTerrain[x, y] = cell.GetHeightMapDataInCell(x % WorldManager.CELL_HMAP_RESOLUTION,
-                                    y % WorldManager.CELL_HMAP_RESOLUTION);
-                            }
+                        _pendingHullGeometry.Remove(id);
+                        if (geometryLoad.IsCompletedSuccessfully)
+                        {
+                            var loaded = geometryLoad.Result;
+                            var size = ship.Template?.ObbSize ?? Vector3.Zero;
+                            if ((!float.IsFinite(size.X) || !float.IsFinite(size.Y) || size.X <= 0f || size.Y <= 0f) &&
+                                loaded.Bounds.X > 0f && loaded.Bounds.Y > 0f)
+                                _hulls.SetShape(id, loaded.Bounds * ship.Scale);
+                            if (loaded.Buoyancy is { } buoyancy)
+                                _hulls.SetBuoyancy(id, buoyancy, ship.ShipModel.WaterDensity, loaded.BrushBounds);
+                        }
                     }
-
-                    if (AppConfiguration.Instance.World.PreLoadTerrain)
-                        Logger.Debug($"Loading {SimulationWorld.Name} heightmap data {cellCount / cellCountMax * 100f:F0}%");
+                    if (ship.Template != null && utcNow < ship.SpawnTime.AddSeconds(ship.Template.PortalTime))
+                        continue;
+                    if (SimulationWorld.ShipStaticBarriers != null)
+                        SimulationWorld.EnsureShipStaticBarrierBaiCell((int)(shipPosition.X / WorldManager.CELL_SIZE), (int)(shipPosition.Y / WorldManager.CELL_SIZE));
+                    if (_waitingForGeometry.Contains(id) && !_pendingHullGeometry.ContainsKey(id) && CollisionReady(new Vector2(shipPosition.X, shipPosition.Y)))
+                    {
+                        _waitingForGeometry.Remove(id);
+                        _hulls.SetHeld(id, false, nowMs);
+                    }
+                    var zone = ship.Transform.ZoneId;
+                    _hulls.SetZone(id, zone);
+                    var (frozen, driveBlocked, turnBlocked) = ship.Buffs.GetShipControlRestrictions();
+                    if (frozen)
+                    {
+                        if (_suspended.Add(id)) _hulls.Deactivate(id, nowMs);
+                        continue;
+                    }
+                    if (_suspended.Remove(id)) _hulls.Activate(id, nowMs);
+                    if (!ship.AttachedCharacters.ContainsKey(AttachPointKind.Driver)) _hulls.SetHelm(id, 0f, 0f, nowMs);
+                    ShipHarpoonRopeController.TickHarpoonRopeControllerLifetime(ship);
+                    var position = ship.Transform.World.Position;
+                    var surface = SimulationWorld.GetWaterSurface(position, out var flow);
+                    var groundKnown = SimulationWorld.Template.TryGetHeight(position.X, position.Y, out var ground);
+                    var hasWater = float.IsFinite(surface) && (groundKnown ? ground < surface : MathF.Abs(position.Z - surface) < 10f);
+                    ship.CachedWaterSurface = surface;
+                    ship.CachedFloorLevel = groundKnown ? ground : 0f;
+                    ship.CachedWaterFlow = flow;
+                    _hulls.SetEnvironment(id, hasWater, surface, groundKnown ? ground : null, hasWater ? flow : Vector3.Zero);
+                    var drive = GetShipDriveAttributes(ship, !driveBlocked, !turnBlocked);
+                    var pose = _hulls.Pose(id);
+                    var windModel = AppConfiguration.Instance.World?.WindModel ?? WorldConfig.WindModelType.Official;
+                    var gameTime = windModel == WorldConfig.WindModelType.Realistic ? TimeManager.Instance.Get() : 0f;
+                    var wind = ShipWind.SpeedMultiplier(ship.Template?.SlaveKind ?? SlaveKind.Boat, windModel, flow,
+                        pose.Rotation, pose.Velocity, gameTime);
+                    drive = drive with { SpeedMultiplier = drive.SpeedMultiplier * wind };
+                    _hulls.SetMovementModifiers(id, drive.SpeedMultiplier, drive.TurnMultiplier, drive);
+                    var recoil = ShipHarpoonRopeController.TickTensionTearAndGetHullRecoilDeltaV(ship, dt);
+                    if (recoil.LengthSquared() > 0f) ApplyWorldVelocity(id, recoil);
+                    _active.Add(id);
+                    _snapshot.Add(ship);
                 }
-
-                var heightmap = new Heightmap(hmapTerrain);
-                WorldHeightMapTester = new HeightmapTester(heightmap);
-                _physWorld.BroadPhaseFilter = new HeightmapDetection(_physWorld, WorldHeightMapTester);
-                _physWorld.DynamicTree.AddProxy(WorldHeightMapTester, false);
+                catch (Exception ex) { Logger.Error(ex, "Hull input failed for {0}", ship.ObjId); }
             }
-            catch (Exception e)
-            {
-                Logger.Error(e);
-            }
-
-            Logger.Info($"PhysicsManager {SimulationWorld.Name} initialized Terrain.");
-        }
-
-        public void StartPhysics()
-        {
-            ThreadRunning = true;
-            _thread = new Thread(PhysicsThread) { Name = "Physics-" + (SimulationWorld?.Name ?? "???") };
-            _thread.Start();
-        }
-
-        private void PhysicsThread()
-        {
-            try
-            {
-                Logger.Debug($"PhysicsThread Start: {Thread.CurrentThread.Name}, targeting {TargetPhysicsTps} TPS");
-
-                var lastTick = TimeSpan.FromMilliseconds(Environment.TickCount64);
-                Thread.Sleep((int)(TargetPhysicsTickTime * 1000f));
-
-                while (ThreadRunning)
-                {
-                    var targetStepTime = TimeSpan.FromSeconds(TargetPhysicsTickTime);
-                    var currentTick = TimeSpan.FromMilliseconds(Environment.TickCount64);
-                    var timeSinceLastTick = currentTick - lastTick;
-                    var timeToNextStep = lastTick + targetStepTime - currentTick;
-
-                    // Adaptive sleep: only sleep if we have time budget remaining
-                    if (timeToNextStep.TotalMilliseconds > 1)
-                    {
-                        Thread.Sleep((int)timeToNextStep.TotalMilliseconds);
-                    }
-                    else if (timeToNextStep.TotalMilliseconds < -TargetPhysicsTps)
-                    {
-                        Logger.Warn($"Physics thread running slow in {SimulationWorld?.Name} at {timeSinceLastTick.TotalMilliseconds:F1} / {targetStepTime.TotalMilliseconds:F1} ms");
-                    }
-
-                    var physicsTotalDelta = TimeSpan.FromMilliseconds(Environment.TickCount64) - lastTick;
-                    lastTick = currentTick;
-                    _physicsLoopIndex++;
-
-                    // 1. Process pending add/remove actions
-                    while (_pendingActions.TryDequeue(out var action)) { action(); }
-
-                    List<(RigidBody body, JVector vel, bool moving)> snapshot = [];
-
-                    lock (_worldLock)
-                    {
-                        // 2. Take snapshot of bodies for state synchronization
-                        foreach (var body in _bodies)
-                        {
-                            if (body == null) { continue; }
-
-                            var vel = body.Velocity;
-                            var moving = vel.LengthSquared() > 0.001f;
-                            snapshot.Add((body, vel, moving));
-                        }
-
-                        // 3. Step the physics world (single step with actual elapsed delta)
-                        try
-                        {
-                            if (_physWorld != null)
-                            {
-                                _physWorld.Step((float)physicsTotalDelta.TotalSeconds, false);
-                            }
-                        }
-                        catch (AccessViolationException ex)
-                        {
-                            Logger.Error(ex, "AccessViolationException during physics step");
-                        }
-                        catch (Exception ex)
-                        {
-                            Logger.Error(ex, "Error during physics step");
-                        }
-
-                        // 4. Per-ship processing
-                        var shipsThisTick = new List<Slave>();
-                        foreach (var (body, _, _) in snapshot)
-                        {
-                            if (body.Tag is not Slave slave) { continue; }
-
-                            try
-                            {
-                                if (slave.Transform.WorldId != SimulationWorld.Id)
-                                    continue;
-
-                                // Skip simulation if still summoning
-                                if (slave.SpawnTime.AddSeconds(slave.Template.PortalTime) > DateTime.UtcNow)
-                                    continue;
-
-                                // Skip dead ships
-                                if (slave.Hp <= 0)
-                                {
-                                    body.SetActivationState(false);
-                                    continue;
-                                }
-
-                                // Skip simulation if body is inactive/sleeping
-                                if (!body.IsActive)
-                                    continue;
-
-                                // Only process ships (not mounts/pets)
-                                if (!_shipControllers.ContainsKey(slave.Id))
-                                    continue;
-
-                                // Cache water surface, floor, and flow (throttled)
-                                var xy = new Vector2(slave.Transform.World.Position.X, slave.Transform.World.Position.Y);
-                                var refreshCache = true;
-                                if (_waterLandCacheStamp.TryGetValue(slave.Id, out var stamp))
-                                {
-                                    var loopsSince = _physicsLoopIndex - stamp.Loop;
-                                    var movedSq = Vector2.DistanceSquared(xy, stamp.Xy);
-                                    refreshCache = loopsSince >= 2 || movedSq > 1f;
-                                }
-
-                                if (refreshCache)
-                                {
-                                    slave.CreateWaterAndLandSurfaceCache();
-                                    _waterLandCacheStamp[slave.Id] = (_physicsLoopIndex, xy);
-                                }
-
-                                // Sync rigid body position to game transform
-                                SyncTransformWithRigidBody(slave);
-
-                                // Process input smoothing and on-land physics
-                                BoatPhysicsTick(slave, physicsTotalDelta);
-
-                                // Harpoon rope tension tear check + recoil
-                                var dtSec = (float)physicsTotalDelta.TotalSeconds;
-                                var recoilDv = ShipHarpoonRopeController.TickTensionTearAndGetHullRecoilDeltaV(slave, dtSec);
-                                if (slave.RigidBody != null && (recoilDv.X * recoilDv.X + recoilDv.Y * recoilDv.Y) > 1e-8f)
-                                {
-                                    _ = new OneShotVelocityKick(_physWorld, slave.RigidBody, new JVector(recoilDv.X, 0f, recoilDv.Y));
-                                }
-
-                                // Resolve terrain/shore contacts (BEFORE force application and sending)
-                                _shipShore.ResolveTerrainContacts(slave, physicsTotalDelta, _physWorld);
-
-                                // Apply current/river drift as position offset (not force!) — only when not grounded
-                                var underPos = slave.Transform.World.Position + Vector3.UnitZ * (slave.ShipController?.ShipModel.MassBoxSizeZ ?? 1f) / -2f * slave.Scale;
-                                if (SimulationWorld.Water.IsWater(underPos, out var flowDirection) && flowDirection.LengthSquared() > 1e-10f)
-                                {
-                                    slave.CachedWaterFlow = flowDirection;
-                                    var groundedNow = slave.GroundContactLatched || slave.CachedFloorLevel > slave.CachedWaterSurface;
-                                    if (!groundedNow)
-                                    {
-                                        var dtFlow = (float)physicsTotalDelta.TotalSeconds;
-                                        slave.RigidBody.Position += new JVector(flowDirection.X * dtFlow, flowDirection.Z * dtFlow, flowDirection.Y * dtFlow);
-                                    }
-                                }
-
-                                shipsThisTick.Add(slave);
-                            }
-                            catch (Exception slaveException)
-                            {
-                                Logger.Error($"PhysicsThread Error on Slave {slave.Id} {slave.Name} ({slave.ObjId}): {slaveException.Message}\n{slaveException.StackTrace}");
-                            }
-                        }
-
-                        // Rope controller expiry (runs even when hull is sleeping)
-                        foreach (var (body, _, _) in snapshot)
-                        {
-                            if (body.Tag is not Slave slave)
-                                continue;
-                            try
-                            {
-                                if (slave.Transform.WorldId != SimulationWorld.Id)
-                                    continue;
-                                if (slave.SpawnTime.AddSeconds(slave.Template.PortalTime) > DateTime.UtcNow)
-                                    continue;
-                                if (!_shipControllers.ContainsKey(slave.Id))
-                                    continue;
-                                ShipHarpoonRopeController.TickHarpoonRopeControllerLifetime(slave);
-                            }
-                            catch (Exception slaveException)
-                            {
-                                Logger.Error($"PhysicsThread Error on Slave {slave.Id} {slave.Name} ({slave.ObjId}): {slaveException.Message}\n{slaveException.StackTrace}");
-                            }
-                        }
-
-                        // Apply forces AFTER terrain resolve so GroundContactLatched is current
-                        foreach (var slave in shipsThisTick)
-                        {
-                            try
-                            {
-                                slave.ShipController?.ApplyForceAndTorque(slave, physicsTotalDelta);
-                            }
-                            catch (Exception slaveException)
-                            {
-                                Logger.Error($"PhysicsThread Error on Slave {slave.Id} {slave.Name} ({slave.ObjId}): {slaveException.Message}\n{slaveException.StackTrace}");
-                            }
-                        }
-
-                        // Ship-to-ship collision
-                        if (shipsThisTick.Count > 0)
-                        {
-                            try
-                            {
-                                _shipShip.ResolveAllPairs(shipsThisTick, physicsTotalDelta);
-                            }
-                            catch (Exception e)
-                            {
-                                Logger.Error($"PhysicsThread ship-ship resolve: {e.Message}\n{e.StackTrace}");
-                            }
-
-                            try
-                            {
-                                foreach (var slave in shipsThisTick)
-                                    slave.StaticObstacleHullDamageContactActive = false;
-
-                                _shipDoodad.ResolveAll(SimulationWorld, shipsThisTick, physicsTotalDelta);
-                            }
-                            catch (Exception e)
-                            {
-                                Logger.Error($"PhysicsThread ship-doodad resolve: {e.Message}\n{e.StackTrace}");
-                            }
-
-                            try
-                            {
-                                if (AppConfiguration.Instance.World.GeoDataMode && SimulationWorld.ShipStaticBarriers != null)
-                                {
-                                    foreach (var slave in shipsThisTick)
-                                    {
-                                        if (slave.RigidBody == null)
-                                            continue;
-                                        var p = slave.Transform.World.Position;
-                                        var cellX2 = (int)(p.X / WorldManager.CELL_SIZE);
-                                        var cellY2 = (int)(p.Y / WorldManager.CELL_SIZE);
-                                        ShipStaticBarrierBaiIngestor.EnsureCell(SimulationWorld, cellX2, cellY2);
-                                    }
-
-                                    _shipBarrier.ResolveAll(SimulationWorld, shipsThisTick, physicsTotalDelta);
-                                }
-                            }
-                            catch (Exception e)
-                            {
-                                Logger.Error($"PhysicsThread ship-barrier resolve: {e.Message}\n{e.StackTrace}");
-                            }
-
-                            try
-                            {
-                                _shipCliff.ResolveAll(SimulationWorld, shipsThisTick, physicsTotalDelta);
-                            }
-                            catch (Exception e)
-                            {
-                                Logger.Error($"PhysicsThread ship-cliff resolve: {e.Message}\n{e.StackTrace}");
-                            }
-
-                            // Ship-pair harpoon tow impulses (after ship-ship so overlap doesn't zero the tow)
-                            try
-                            {
-                                ShipHarpoonTowPhysics.ApplyShipPairHarpoonTowImpulses(shipsThisTick, (float)physicsTotalDelta.TotalSeconds);
-                            }
-                            catch (Exception e)
-                            {
-                                Logger.Error($"PhysicsThread ship-pair harpoon tow: {e.Message}\n{e.StackTrace}");
-                            }
-
-                            // Tick damage accumulators
-                            foreach (var slave in shipsThisTick)
-                            {
-                                try
-                                {
-                                    slave.TickStaticObstacleHullDamage(physicsTotalDelta);
-                                }
-                                catch (Exception ex)
-                                {
-                                    Logger.Error($"PhysicsThread static-obstacle hull damage: {ex.Message}\n{ex.StackTrace}");
-                                }
-                            }
-                        }
-
-                        // Send movement data AFTER all interactions are resolved (client sees corrected position)
-                        foreach (var slave in shipsThisTick)
-                        {
-                            try
-                            {
-                                SendUpdatedMovementData(slave, slave.RigidBody, physicsTotalDelta);
-                            }
-                            catch (Exception slaveException)
-                            {
-                                Logger.Error($"PhysicsThread Error on Slave {slave.Id} {slave.Name} ({slave.ObjId}): {slaveException.Message}\n{slaveException.StackTrace}");
-                            }
-                        }
-                    }
-                }
-            }
-            catch (Exception e)
-            {
-                Logger.Error($"PhysicsThread Error: {e.Message}\n{e.StackTrace}");
-            }
-            finally
-            {
-                Logger.Debug($"PhysicsThread End: {Thread.CurrentThread.Name}");
-            }
-        }
-
-        private void SyncTransformWithRigidBody(Slave slave)
-        {
-            var slaveRigidBody = slave.RigidBody;
-            var xDelta = slaveRigidBody.Position.X - slave.Transform.World.Position.X;
-            var yDelta = slaveRigidBody.Position.Z - slave.Transform.World.Position.Y;
-            var zDelta = slaveRigidBody.Position.Y - slave.Transform.World.Position.Z;
-
-            slave.Transform.Local.Translate(xDelta, yDelta, zDelta);
-            var rotation = slaveRigidBody.Orientation;
-            slave.Transform.Local.ApplyFromQuaternion(rotation.X, rotation.Z, rotation.Y, rotation.W);
-        }
-
-        public void AddShip(Slave slave)
-        {
-            var shipModel = ModelManager.Instance.GetShipModel(slave.ModelId);
-            if (shipModel == null || shipModel.Mass <= 0)
-            {
-                Logger.Error($"Invalid ship model for slave {slave.Name}");
-                return;
-            }
-
-            var pos = new JVector(slave.Transform.World.Position.X, slave.Transform.World.Position.Z, slave.Transform.World.Position.Y);
-            var rot = JQuaternion.CreateRotationY(slave.Transform.World.Rotation.Z);
-            var ctrl = new ShipController(world: _physWorld, shipModel: shipModel);
-
-            ctrl.Build(initialPosition: pos, initialOrientation: rot);
-            // Disable gravity immediately after Build so the physics thread cannot apply even
-            // a single gravity tick before Buoyancy.PreStep first processes this body.
-            // Without this a race window between Build() and AddForRectangularParallelepiped()
-            // lets one step of gravity run, giving the hull ~0.5 m/s downward velocity that
-            // accumulates over PortalTime into a large positional offset (visible dive on spawn).
-            ctrl.Hull.AffectedByGravity = false;
-            ctrl.Hull.Velocity = JVector.Zero;
-            ctrl.Hull.AngularVelocity = JVector.Zero;
-
-            _shipControllers[slave.Id] = ctrl;
-            slave.RigidBody = ctrl.Hull;
-            slave.RigidBody.Tag = slave;
-            slave.ShipController = ctrl;
-
-            // During PortalTime the physics thread skips ship processing (including transform sync),
-            // so ensure the initial server-side Transform matches the physics spawn position.
-            SyncTransformWithRigidBody(slave);
-            slave.Transform.FinalizeTransform();
-            // Pre-populate water/floor cache so Buoyancy.PreStep has a valid CachedWaterSurface on the
-            // very first tick after PortalTime ends. Without this the cache is 0, CustomWater() returns
-            // true → waterSurfaceLevel overrides to 0 → buoyancy depth ≤ 0 → no upward force → ship
-            // sinks one tick under gravity, then bounces back (the visible submersion/surfacing on spawn).
-            slave.CreateWaterAndLandSurfaceCache();
-            ctrl.Replication.Reset();
-            slave.WavePitchPhase = 0f;
-            slave.ShipHullCollisionDamageCooldownByOtherShipId.Clear();
-            slave.StaticObstacleHullDamageContactActive = false;
-            slave.StaticObstacleHullDamageSecondsAccumulator = 0f;
-            slave.StaticObstacleHullDamageNoContactSeconds = 0f;
-
-            EnqueueAddBody(slave.RigidBody);
-            _buoyancy.AddForRectangularParallelepiped(slave.RigidBody, 3);
-
-            Logger.Debug($"AddShip {slave.Name} -> {SimulationWorld.Name}");
-        }
-
-        /// <summary>
-        /// Removes a ship from physics. Thread-safe: defers mutations to the physics thread.
-        /// </summary>
-        public void RemoveShip(Slave slave)
-        {
-            if (slave.RigidBody == null) return;
-
-            var rigidBody = slave.RigidBody;
-            var slaveId = slave.Id;
-            var slaveRef = slave;
-
-            void RemoveFromPhysicsThread()
-            {
-                // Second queued removal (same body): first lambda already nulled RigidBody.
-                if (slaveRef.RigidBody != rigidBody)
-                    return;
-
-                rigidBody.SetActivationState(false);
-                _physWorld.Remove(rigidBody);
-                _buoyancy.Remove(rigidBody);
-                _bodies.Remove(rigidBody);
-                _shipControllers.Remove(slaveId);
-                _waterLandCacheStamp.Remove(slaveId);
-
-                slaveRef.RigidBody = null;
-                slaveRef.ShipController = null;
-            }
-
-            if (!ThreadRunning)
-            {
-                RemoveFromPhysicsThread();
-            }
-            else
-            {
-                _pendingActions.Enqueue(RemoveFromPhysicsThread);
-            }
-
-            Logger.Debug($"RemoveShip {slave.Name} <- {SimulationWorld.Name}");
-        }
-
-        private void BoatPhysicsTick(Slave slave, TimeSpan deltaTime)
-        {
-            var shipModel = slave.ShipController?.ShipModel;
-            if (shipModel == null) return;
-
-            _shipShore.ApplyOnLandPhysics(slave, deltaTime);
-
-            // Check if the ship has a driver
-            var hasDriver = slave.AttachedCharacters.ContainsKey(AttachPointKind.Driver);
-            if (hasDriver)
-            {
-                // Smooth toward client input in float space, then round — avoids sbyte stair-stepping on rudder animation.
-                const float SmoothingFactor = 0.12f;
-                slave.ThrottleSmoothed += (slave.ThrottleRequest - slave.ThrottleSmoothed) * SmoothingFactor;
-                slave.SteeringSmoothed += (slave.SteeringRequest - slave.SteeringSmoothed) * SmoothingFactor;
-                slave.Throttle = (sbyte)Math.Clamp((int)Math.Round(slave.ThrottleSmoothed), -128, 127);
-                slave.Steering = (sbyte)Math.Clamp((int)Math.Round(slave.SteeringSmoothed), -128, 127);
-            }
-            else
-            {
-                // If there is no driver, we reset the control
-                slave.ThrottleRequest = 0;
-                slave.SteeringRequest = 0;
-                slave.Throttle = 0;
-                slave.Steering = 0;
-                slave.ThrottleSmoothed = 0f;
-                slave.SteeringSmoothed = 0f;
-            }
-        }
-
-        private void SendUpdatedMovementData(Slave slave, RigidBody rigidBody, TimeSpan deltaTime)
-        {
-            var moveType = (ShipMoveType)MoveType.GetType(MoveTypeEnum.Ship);
-            moveType.UseSlaveBase(slave);
-
-            // Get current rotation of the ship
-            var rpy = PhysicsUtil.GetYawPitchRollFromMatrix(JMatrix.CreateFromQuaternion(rigidBody.Orientation));
-
-            // Visual-only bank (ship leans into turns). Applied to replicated rotation, not physics.
-            var maxBankDeg = ComputeVisualMaxBankDegFromShipModel(slave.ShipController?.ShipModel, slave.Scale);
-            const float bankResponse = 7.5f;
-            var dt = Math.Max(0.0001f, (float)deltaTime.TotalSeconds);
-            var maxBankRad = maxBankDeg.DegToRad();
-            var yawRate = rigidBody.AngularVelocity.Y;
-            var horizSpeed = MathF.Sqrt(
-                rigidBody.Velocity.X * rigidBody.Velocity.X +
-                rigidBody.Velocity.Z * rigidBody.Velocity.Z);
-            var speedFactor = Math.Clamp(horizSpeed / 2.5f, 0f, 1f);
-            var targetBank = Math.Clamp(-yawRate * 0.9f, -maxBankRad, maxBankRad) * speedFactor;
-            var a = 1f - MathF.Exp(-bankResponse * dt);
-            slave.BankAngle += (targetBank - slave.BankAngle) * a;
-
-            _shipShore.UpdateVisualGroundPitch(slave, rigidBody, deltaTime);
-
-            var wavePitchRad = ComputeVisualWavePitchOnWater(slave, rigidBody, dt);
-
-            // Replication smoothing for clients
-            const float repLambdaHorizFree = 22f;
-            const float repLambdaHorizContact = 11f;
-            const float repLambdaVertFree = 8f;
-            const float repLambdaVertContact = 4f;
-            const float repLambdaBankFree = 4f;
-            const float repLambdaBankContact = 2f;
-            var rep = slave.ShipController!.Replication;
-            var repLambdaH = rep.ContactHoldTicks > 0 ? repLambdaHorizContact : repLambdaHorizFree;
-            var repLambdaV = rep.ContactHoldTicks > 0 ? repLambdaVertContact : repLambdaVertFree;
-            var repLambdaB = rep.ContactHoldTicks > 0 ? repLambdaBankContact : repLambdaBankFree;
-            var repAlphaH = 1f - MathF.Exp(-repLambdaH * dt);
-            var repAlphaV = 1f - MathF.Exp(-repLambdaV * dt);
-            var repAlphaB = 1f - MathF.Exp(-repLambdaB * dt);
-
-            var tgtX = rigidBody.Position.X;
-            var tgtY = rigidBody.Position.Z;
-            var tgtZ = rigidBody.Position.Y;
-            var tgtVx = rigidBody.Velocity.X;
-            var tgtVy = rigidBody.Velocity.Z;
-            var tgtVz = rigidBody.Velocity.Y;
-
-            if (!rep.Seeded)
-            {
-                rep.PosX = tgtX;
-                rep.PosY = tgtY;
-                rep.PosZ = tgtZ;
-                rep.VelPx = tgtVx;
-                rep.VelPy = tgtVy;
-                rep.VelPz = tgtVz;
-                rep.BankSmoothed = slave.BankAngle;
-                rep.GroundPitchSmoothed = slave.GroundPitchAngle;
-                rep.Seeded = true;
-            }
-            else
-            {
-                rep.PosX += (tgtX - rep.PosX) * repAlphaH;
-                rep.PosY += (tgtY - rep.PosY) * repAlphaH;
-                rep.PosZ += (tgtZ - rep.PosZ) * repAlphaV;
-                rep.VelPx += (tgtVx - rep.VelPx) * repAlphaH;
-                rep.VelPy += (tgtVy - rep.VelPy) * repAlphaH;
-                rep.VelPz += (tgtVz - rep.VelPz) * repAlphaV;
-                rep.BankSmoothed += (slave.BankAngle - rep.BankSmoothed) * repAlphaB;
-                rep.GroundPitchSmoothed += (slave.GroundPitchAngle - rep.GroundPitchSmoothed) * repAlphaV;
-            }
-
-            var bankedRpy = (rpy.Item1, rpy.Item2 + rep.BankSmoothed, rpy.Item3 + rep.GroundPitchSmoothed + wavePitchRad);
-
-            var (rotZ, rotY, rotX) = MathUtil.GetSlaveRotationFromDegrees(bankedRpy.Item1, bankedRpy.Item2, bankedRpy.Item3);
-            moveType.RotationX = rotX;
-            moveType.RotationY = rotY;
-            moveType.RotationZ = rotZ;
-
-            moveType.X = rep.PosX;
-            moveType.Y = rep.PosY;
-            moveType.Z = rep.PosZ;
-
-            moveType.AngVelX = rigidBody.AngularVelocity.X;
-            moveType.AngVelY = rigidBody.AngularVelocity.Z;
-            moveType.AngVelZ = rigidBody.AngularVelocity.Y;
-
-            const int velMultiplier = 2048;
-            moveType.VelX = (short)(rep.VelPx * velMultiplier);
-            moveType.VelY = (short)(rep.VelPy * velMultiplier);
-            moveType.VelZ = (short)(rep.VelPz * velMultiplier);
-
-            // Apply new Location/Rotation to GameObject
-            slave.Transform.Local.SetPosition(rigidBody.Position.X, rigidBody.Position.Z, rigidBody.Position.Y);
-            slave.Transform.Local.ApplyFromQuaternion(rigidBody.Orientation);
-            slave.Transform.Local.SetRotation(
-                slave.Transform.Local.Rotation.X,
-                slave.Transform.Local.Rotation.Y + rep.BankSmoothed,
-                slave.Transform.Local.Rotation.Z + rep.GroundPitchSmoothed + wavePitchRad);
-
-            // Send the packet
-            slave.BroadcastPacket(new SCOneUnitMovementPacket(slave.ObjId, moveType), false);
-
-            // Update all to main Slave and it's children
-            slave.Transform.FinalizeTransform();
-
-            if (rep.ContactHoldTicks > 0)
-                rep.ContactHoldTicks--;
-        }
-
-        /// <summary>
-        /// Waterline length = max(X,Y), beam = min(X,Y), height = Z, mass from ship_models.
-        /// </summary>
-        private static bool TryGetShipMassBoxWaterlineExtents(ShipModel model, float scale,
-            out float length, out float beam, out float height, out float mass)
-        {
-            if (model == null)
-            {
-                length = beam = height = mass = 0f;
-                return false;
-            }
-
-            var s = MathF.Max(scale, 0.01f);
-            var hx = model.MassBoxSizeX * s;
-            var hy = model.MassBoxSizeY * s;
-            length = MathF.Max(MathF.Max(hx, hy), 0.25f);
-            beam = MathF.Max(MathF.Min(hx, hy), 0.25f);
-            height = MathF.Max(model.MassBoxSizeZ * s, 0.15f);
-            mass = MathF.Max(model.Mass, 10f);
-            return true;
-        }
-
-        private static void GetVisualWavePitchModelFactors(ShipModel model, float scale, out float maxAmpRad, out float omega)
-        {
-            const float baseDeg = 3f;
-            const float baseHz = 0.06f;
-            if (!TryGetShipMassBoxWaterlineExtents(model, scale, out var length, out _, out _, out var mass))
-            {
-                maxAmpRad = baseDeg.DegToRad();
-                omega = 2f * MathF.PI * baseHz;
-                return;
-            }
-
-            const float refLength = 14f;
-            const float refMass = 85000f;
-
-            var lenRatio = Math.Clamp(refLength / length, 0.35f, 2.5f);
-            var massRatio = Math.Clamp(MathF.Sqrt(refMass / mass), 0.45f, 2.2f);
-            var ampMul = MathF.Pow(lenRatio, 0.38f) * MathF.Pow(massRatio, 0.28f);
-            var maxDeg = Math.Clamp(baseDeg * ampMul, 1.1f, 5.5f);
-            maxAmpRad = maxDeg.DegToRad();
-
-            var freqMul = MathF.Pow(Math.Clamp(length / refLength, 0.5f, 2.2f), -0.18f);
-            var hz = Math.Clamp(baseHz * freqMul, 0.042f, 0.078f);
-            omega = 2f * MathF.PI * hz;
-        }
-
-        /// <summary>
-        /// Visual-only pitch oscillation on open water. Does not affect rigid body.
-        /// </summary>
-        private static float ComputeVisualWavePitchOnWater(Slave slave, RigidBody rigidBody, float dt)
-        {
-            var grounded = slave.CachedFloorLevel > slave.CachedWaterSurface || slave.GroundContactLatched;
-            if (grounded)
-                return 0f;
-
-            var submerged = MathF.Max(0f, slave.CachedWaterSurface - rigidBody.Position.Y);
-            const float submergedForFullAmp = 0.32f;
-            var depthMul = Math.Clamp(submerged / submergedForFullAmp, 0f, 1f);
-            if (depthMul <= 0f)
-                return 0f;
-
-            GetVisualWavePitchModelFactors(slave.ShipController?.ShipModel, slave.Scale, out var maxAmpRad, out var omega);
-            slave.WavePitchPhase += omega * dt;
-            if (slave.WavePitchPhase > MathF.PI * 4000f)
-                slave.WavePitchPhase -= MathF.PI * 4000f;
-
-            var phaseOff = (slave.ObjId & 511) * 0.211f;
-            return MathF.Sin(slave.WavePitchPhase + phaseOff) * maxAmpRad * depthMul;
-        }
-
-        /// <summary>
-        /// Max visual bank (degrees) for turn lean from ship_models mass box and mass.
-        /// </summary>
-        private static float ComputeVisualMaxBankDegFromShipModel(ShipModel model, float scale)
-        {
-            if (!TryGetShipMassBoxWaterlineExtents(model, scale, out var length, out var beam, out var height, out var mass))
-                return 8f;
-
-            const float refLength = 14f;
-            const float refBeam = 1.5f;
-            const float refHeight = 16f;
-            const float refMass = 85000f;
-            const float baseDeg = 9f;
-
-            var lengthFactor = MathF.Pow(Math.Clamp(length / refLength, 0.35f, 2.8f), 0.22f);
-            var beamFactor = MathF.Pow(Math.Clamp(refBeam / beam, 0.65f, 1.6f), 0.28f);
-            var massFactor = MathF.Pow(Math.Clamp(refMass / mass, 0.2f, 4f), 0.18f);
-            var heightFactor = MathF.Pow(Math.Clamp(refHeight / height, 0.5f, 2f), 0.12f);
-
-            var deg = baseDeg * lengthFactor * beamFactor * massFactor * heightFactor;
-            return Math.Clamp(deg, 5f, 14f);
-        }
-
-        public void Stop()
-        {
-            ThreadRunning = false;
-
-            if (_thread != null && _thread.IsAlive)
+            _tickZones.Clear();
+            _tickBrushes.Clear();
+            _hulls.Advance(_active, nowMs, _mass);
+            ShipHarpoonTowPhysics.Apply(_snapshot, _hulls, dt);
+            PrefetchNearby(nowMs);
+            foreach (var ship in _snapshot)
             {
                 try
                 {
-                    if (!_thread.Join(TimeSpan.FromSeconds(5)))
-                    {
-                        Logger.Warn("Physics thread did not terminate in time");
-                    }
+                    var pose = _hulls.Pose(ship.ObjId);
+                    ship.PhysicsState = new ShipPhysicsState(pose);
+                    ship.Transform.Local.SetPosition((float)pose.X, (float)pose.Y, pose.Z);
+                    ship.Transform.Local.ApplyFromQuaternion(pose.Rotation);
+                    ship.Throttle = (sbyte)Math.Clamp(pose.ThrottleStep, -127, 127);
+                    ship.Steering = (sbyte)Math.Clamp(MathF.Round(pose.Steering * 127f), -127f, 127f);
+                    ship.Rpm = (sbyte)Math.Clamp(MathF.Round(pose.Rpm * 127f), 0f, 127f);
+                    ship.Speed = new Vector2(pose.Velocity.X, pose.Velocity.Y).Length();
+                    ship.Transform.FinalizeTransform();
+                    ship.BroadcastPacket(new SCOneUnitMovementPacket(ship.ObjId, ShipMovementCodec.Movement(ship, pose)), false);
                 }
-                catch (Exception ex)
-                {
-                    Logger.Error(ex, "Error waiting for physics thread");
-                }
+                catch (Exception ex) { Logger.Error(ex, "Hull report failed for {0}", ship.ObjId); }
             }
+            _collisionReporter.Flush(nowMs, _ships.Keys, _hulls, _reportCollision);
         }
+    }
 
-        public void Dispose()
+    private void UpdateShipMass(Ship entry, long nowMs)
+    {
+        if (entry.MassTick == _tickVersion) return;
+        var ship = entry.Unit;
+        var hullMass = ship.ShipModel.Mass;
+        var reportMass = hullMass;
+        _aboard.Clear();
+        var attributeMass = AttributeMass(ship) + SeatedRiderMass(ship);
+        foreach (var part in entry.Parts)
         {
-            Dispose(true);
-            GC.SuppressFinalize(this);
+            if (!ReferenceEquals(part.Transform.Parent, ship.Transform)) continue;
+            attributeMass += AttributeMass(part) + SeatedRiderMass(part);
+            if (float.IsFinite(part.FittedCollisionMass) && part.FittedCollisionMass > 0f)
+                reportMass += part.FittedCollisionMass;
         }
+        entry.ReportMass = MathF.Max(reportMass, 1f);
 
-        protected virtual void Dispose(bool disposing)
+        var template = ship.Template;
+        if (template is { Capacity: > 0, AddedShipMassPerUnit: > 0f })
         {
-            if (!disposing || Interlocked.Exchange(ref _disposed, 1) != 0)
-                return;
-
-            try
-            {
-                _physWorld?.Dispose();
-            }
-            catch (AccessViolationException ex)
-            {
-                Logger.Error(ex, "AccessViolationException disposing physics world");
-            }
-            catch (Exception ex)
-            {
-                Logger.Error(ex, "Error disposing physics world");
-            }
+            CountLinkedRiders(ship);
+            foreach (var part in entry.Parts)
+                if (ReferenceEquals(part.Transform.Parent, ship.Transform))
+                    CountLinkedRiders(part);
         }
 
-        public bool CustomWater(ref JVector area)
+        var mass = entry.Load.Update(nowMs, hullMass, template?.Capacity ?? 0, template?.AddedShipMassPerUnit ?? 0f,
+            _aboard.Count, attributeMass, SlaveManager.Instance.ShipMassReductionPerSecond);
+        if (entry.ExtraMass != mass)
         {
-            return SimulationWorld?.IsWater(new Vector3(area.X, area.Z, area.Y), out _) ?? area.Y <= (SimulationWorld?.OceanLevel ?? DefaultWaterLevel);
+            _hulls.SetExtraMass(ship.ObjId, mass);
+            entry.ExtraMass = mass;
         }
+        entry.MassTick = _tickVersion;
+    }
 
-        public void EnqueueAddBody(RigidBody body)
+    private float SeatedRiderMass(Slave vehicle)
+    {
+        var mass = 0f;
+        foreach (var (_, rider) in vehicle.AttachedCharacters)
+            if (ReferenceEquals(rider.Transform.Parent, vehicle.Transform) && _aboard.Add(rider.ObjId))
+                mass += AttributeMass(rider);
+        return mass;
+    }
+
+    private void CountLinkedRiders(Slave vehicle)
+    {
+        CountLinkedRidersAt(vehicle.Transform);
+        foreach (var doodad in vehicle.AttachedDoodads)
+            if (ReferenceEquals(doodad.Transform.Parent, vehicle.Transform))
+                CountLinkedRidersAt(doodad.Transform);
+    }
+
+    private void CountLinkedRidersAt(Transform attachment)
+    {
+        attachment.CopyRidersTo(_attachmentChildren);
+        foreach (var child in _attachmentChildren)
         {
-            if (body == null) return;
-            _pendingActions.Enqueue(() =>
-            {
-                _bodies.Add(body);
-            });
+            if (child.GameObject is not Unit rider) continue;
+            if (ReferenceEquals(child.StickyParent, attachment) ||
+                rider is Character character && ReferenceEquals(character.Bonding?.GetOwner()?.Transform, attachment))
+                _aboard.Add(rider.ObjId);
         }
+        _attachmentChildren.Clear();
+    }
 
-        public void EnqueueRemoveBody(RigidBody body)
+    private static float AttributeMass(Unit unit)
+    {
+        var multiplier = unit.CalculateWithBonuses(0d, UnitAttribute.MassMul);
+        var baseMass = multiplier == 0d ? 0d : Math.Truncate((float)multiplier * unit.Facets * 0.001f);
+        return (float)Math.Truncate(unit.CalculateWithBonuses(baseMass, UnitAttribute.Mass));
+    }
+
+    private void ApplyWorldVelocity(uint id, Vector3 delta)
+    {
+        var yaw = _hulls.Pose(id).Rotation;
+        var local = Vector3.Transform(delta, Quaternion.Conjugate(yaw));
+        _hulls.ApplyImpulse(id, new HullImpulse(local, Vector3.Zero, Vector3.Zero, Vector3.Zero));
+    }
+
+    internal static ShipDriveAttributes GetShipDriveAttributes(Slave ship, bool canDrive, bool canTurn)
+    {
+        float FacetBonus(UnitAttribute attribute, UnitAttribute multiplier)
         {
-            if (body == null) return;
-            _pendingActions.Enqueue(() =>
-            {
-                _bodies.Remove(body);
-            });
+            var baseValue = Math.Truncate(ship.CalculateWithBonuses(0d, multiplier) * ship.Facets * 0.001d);
+            return (float)Math.Truncate(ship.CalculateWithBonuses(baseValue, attribute)) * 0.001f;
         }
 
-        public static float GetRollAngle(JMatrix orientation)
+        return new ShipDriveAttributes(ship.MoveSpeedMul, ship.TurnSpeed,
+            FacetBonus(UnitAttribute.SteeringSpeed, UnitAttribute.SteeringSpeedMul),
+            FacetBonus(UnitAttribute.ReverseVelocity, UnitAttribute.ReverseVelocityMul), canDrive, canTurn);
+    }
+
+    private void ReportCollision(uint id, HullCollisionWindow contact, float impact)
+    {
+        if (!_ships.TryGetValue(id, out var ship)) return;
+        try
         {
-            var yawPitchRoll = GetYawPitchRollFromJMatrix(orientation);
-            return yawPitchRoll.Item2;
+            _ships.TryGetValue(contact.OtherBcId, out var other);
+            var mass = _hulls.ReportsImpactMass ? contact.OwnMass : ship.ReportMass;
+            SlaveCollisionDamage.ApplyFromImpact(ship.Unit, contact.OwnPart, impact, mass, other?.Unit);
         }
+        catch (Exception ex) { Logger.Error(ex, "Hull collision failed for {0}", id); }
+    }
 
-        public static (float, float, float) GetYawPitchRollFromJMatrix(JMatrix mat)
+    public void StartPhysics()
+    {
+        lock (_lifetimeLock)
         {
-            return MathUtil.GetYawPitchRollFromQuat(JMatrixToQuaternion(mat));
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_running) return;
+            Initialize();
+            _running = true;
+            _thread = new Thread(Run) { Name = "Hull-" + SimulationWorld.Id, IsBackground = true };
+            _thread.Start();
         }
+    }
 
-        public static Quaternion JMatrixToQuaternion(JMatrix matrix)
+    private void Run()
+    {
+        while (_running && ReferenceEquals(Thread.CurrentThread, _thread))
         {
-            var jq = JQuaternion.CreateFromMatrix(matrix);
-
-            return new Quaternion() { X = jq.X, Y = jq.Y, Z = jq.Z, W = jq.W };
+            var now = Environment.TickCount64;
+            try { Tick(now); }
+            catch (Exception ex) { Logger.Error(ex, "Hull simulation failed in world {0}", SimulationWorld.Id); }
+            var period = 1000d / Math.Clamp(float.IsFinite(TargetPhysicsTps) ? TargetPhysicsTps : 25f, 1f, 240f);
+            Thread.Sleep(Math.Max(1, (int)(period - (Environment.TickCount64 - now))));
         }
+    }
+
+    public void Stop()
+    {
+        Thread thread;
+        lock (_lifetimeLock) { _running = false; thread = _thread; }
+        if (thread != null && thread != Thread.CurrentThread && !thread.Join(TimeSpan.FromSeconds(5)))
+            throw new TimeoutException("Hull simulation did not stop in world " + SimulationWorld.Id);
+    }
+
+    public void Dispose()
+    {
+        lock (_lifetimeLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+        }
+        Stop();
+        lock (_tickLock)
+        {
+            foreach (var ship in _ships.Values) ship.Unit.PhysicsState = null;
+            _ships.Clear();
+            SimulationWorld?.StaticGeometry?.SetRetainedZones(this, SimulationWorld.Template, []);
+            _suspended.Clear();
+            _waitingForGeometry.Clear();
+            _pendingHullGeometry.Clear();
+            if (SimulationWorld != null) ShipDoodadCollision.Instance.RemoveWorld(SimulationWorld.Id);
+            while (_commands.TryDequeue(out _)) { }
+            _hulls?.Dispose();
+        }
+    }
+
+    private sealed class Ship
+    {
+        public Ship(Slave unit, float hullMass)
+        {
+            Unit = unit;
+            // SlaveManager fits the children before registering the hull. The roster belongs to this hull lifetime.
+            Parts = unit.AttachedSlaves.ToArray();
+            ReportMass = MathF.Max(hullMass, 1f);
+        }
+
+        public Slave Unit { get; }
+        public Slave[] Parts { get; }
+        public float ReportMass { get; set; }
+        public HullMassState Load { get; } = new();
+        public float ExtraMass { get; set; }
+        public long MassTick { get; set; }
     }
 }

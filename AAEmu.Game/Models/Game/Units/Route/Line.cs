@@ -23,10 +23,12 @@ public class Line : Patrol
             Stop(npc);
             return;
         }
+        var startPosition = npc.Transform.Local.Position;
+        var usesGroundSurface = npc.UsesGroundSurface;
         var move = false;
-        var x = npc.Transform.Local.Position.X - Position.X;
-        var y = npc.Transform.Local.Position.Y - Position.Y;
-        var z = npc.Transform.Local.Position.Z - Position.Z;
+        var x = startPosition.X - Position.X;
+        var y = startPosition.Y - Position.Y;
+        var z = usesGroundSurface ? 0f : startPosition.Z - Position.Z;
         var MaxXYZ = Math.Max(Math.Max(Math.Abs(x), Math.Abs(y)), Math.Abs(z));
         float tempMovingDistance;
 
@@ -81,7 +83,7 @@ public class Line : Patrol
             }
             move = true;
         }
-        if (Math.Abs(z) > distance)
+        if (!usesGroundSurface && Math.Abs(z) > distance)
         {
             if (Math.Abs(MaxXYZ - Math.Abs(z)) > tolerance)
             {
@@ -107,6 +109,12 @@ public class Line : Patrol
             move = true;
         }
 
+        if (usesGroundSurface && npc.TryResolveMovementSurface(npc.Transform.Local.Position, startPosition.Z, out var surface))
+        {
+            npc.Transform.Local.SetHeight(surface.Height);
+            npc.ApplyResolvedMovementHeight(surface);
+        }
+
         // 模拟unit
         // simulation unit
         var moveType = (UnitMoveType)MoveType.GetType(MoveTypeEnum.Unit);
@@ -115,7 +123,11 @@ public class Line : Patrol
         // Change the NPC coordinates
         moveType.X = npc.Transform.Local.Position.X;
         moveType.Y = npc.Transform.Local.Position.Y;
-        if (npc.TemplateId == 13677 || npc.TemplateId == 13676) // swimming
+        if (usesGroundSurface)
+        {
+            moveType.Z = npc.Transform.World.Position.Z;
+        }
+        else if (npc.TemplateId == 13677 || npc.TemplateId == 13676) // swimming
         {
             moveType.Z = 98.5993f;
         }

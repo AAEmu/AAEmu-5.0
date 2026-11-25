@@ -1,8 +1,9 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 
 using AAEmu.Commons.Network;
 using AAEmu.Game.Core.Managers;
+using AAEmu.Game.Core.Packets.G2C;
 using AAEmu.Game.Models.Game.Skills.Buffs;
 using AAEmu.Game.Models.Game.Skills.Templates;
 using AAEmu.Game.Models.Game.Units;
@@ -25,7 +26,14 @@ public class Buff
     protected static readonly Logger Logger = LogManager.GetCurrentClassLogger();
 
     private readonly object _lock = new();
-    private int _tickCount;
+    private Unit _sourceDeathSubscriber;
+    private BuffAura _aura;
+    internal BuffAura OriginAura { get; set; }
+    internal HashSet<Buff> GrantingForms { get; set; }
+    internal bool FormGrantOnly { get; set; }
+    private int _finished;
+    private long _scheduleVersion;
+    internal long ScheduleVersion => Interlocked.Read(ref _scheduleVersion);
 
     public uint Index { get; set; }
     public Skill Skill { get; set; }
@@ -38,6 +46,7 @@ public class Buff
     public int Duration { get; set; }
     public int BaseDuration { get; set; }
     public double Tick { get; set; }
+    internal double TickManaPayment { get; set; }
     public DateTime StartTime { get; set; }
     public DateTime EndTime { get; set; }
     public int Charge { get; set; }
@@ -85,21 +94,24 @@ public class Buff
     /// </summary>
     private void InitializeEffect()
     {
-        // Запуск стартового действия баффа.
+        Interlocked.Increment(ref _scheduleVersion);
         Template.Start(Caster, Owner, this);
         InitializeTiming();
 
         Tick = Template.GetTick();
-        if (Tick > 0)
+        if (Template.HasAura)
+            _aura ??= new BuffAura(this);
+        if (NextWakeDelay is { } delay)
+            EffectTaskManager.AddDispelTask(this, delay);
+    }
+
+    internal double? NextWakeDelay
+    {
+        get
         {
-            var timeLeft = GetTimeLeft();
-            // Если ещё есть оставшееся время, рассчитываем количество тактов.
-            _tickCount = timeLeft > 0 ? (int)(timeLeft / Tick + 0.5f + 1) : -1;
-            EffectTaskManager.AddDispelTask(this, Tick);
-        }
-        else
-        {
-            EffectTaskManager.AddDispelTask(this, GetTimeLeft());
+            var interval = Tick > 0 ? Tick : _aura != null ? 1000d : 0d;
+            return Duration > 0 ? interval > 0 ? Math.Min(interval, GetTimeLeft()) : GetTimeLeft()
+                : interval > 0 ? interval : null;
         }
     }
 
@@ -124,34 +136,53 @@ public class Buff
                 return;
 
             case EffectState.Acting:
-                if (_tickCount == -1)
+                var expired = Duration > 0 && GetTimeLeft() <= 0;
+                if (Tick > 0)
+                    Template.TimeToTimeApply(Caster, Owner, this);
+                if (!expired && (Tick > 0 || _aura != null))
                 {
-                    if (Template.OnActionTime)
-                    {
-                        Template.TimeToTimeApply(Caster, Owner, this);
-                        return;
-                    }
+                    _aura?.Pulse();
+                    return;
                 }
-                else if (_tickCount > 0)
-                {
-                    _tickCount--;
-                    if (Template.OnActionTime && _tickCount > 0)
-                    {
-                        Template.TimeToTimeApply(Caster, Owner, this);
-                        return;
-                    }
-                }
-                // Если счетчик достиг нуля, переходим к завершению баффа.
                 State = EffectState.Finishing;
                 break;
         }
 
         if (State == EffectState.Finishing)
         {
-            State = EffectState.Finished;
-            InUse = false;
-            StopEffectTask(replace);
+            Finish(replace, expired: true);
         }
+    }
+
+    internal bool HasSameSource(Buff other) =>
+        (SkillCaster?.ObjId ?? Caster?.ObjId) == (other.SkillCaster?.ObjId ?? other.Caster?.ObjId);
+
+    internal void SyncSourceDeathSubscription()
+    {
+        lock (_lock)
+        {
+            var source = Template.RemoveOnSourceDead && !IsEnded() ? Caster : null;
+            if (_sourceDeathSubscriber == source)
+                return;
+            if (_sourceDeathSubscriber != null)
+                _sourceDeathSubscriber.Events.OnDeath -= SourceDied;
+            _sourceDeathSubscriber = source;
+            if (source != null)
+                source.Events.OnDeath += SourceDied;
+        }
+    }
+
+    private void SourceDied(object sender, OnDeathArgs args)
+    {
+        if (args.Victim == Caster)
+            Exit();
+    }
+
+    internal void NotifyStackChanged()
+    {
+        Template.ApplyBonuses(Owner, this);
+        if (!Passive)
+            Owner.BroadcastPacket(new SCBuffUpdatedPacket(Owner.ObjId, Index, Stack, Charge), true);
     }
 
     public void OverwriteWith(Buff newBuff)
@@ -163,8 +194,11 @@ public class Buff
             // Обновляем параметры баффа
             Charge = newBuff.Charge;
             AbLevel = newBuff.AbLevel;
+            Skill = newBuff.Skill;
             Caster = newBuff.Caster;
             SkillCaster = newBuff.SkillCaster;
+            OriginAura = newBuff.OriginAura;
+            SyncSourceDeathSubscription();
             BaseDuration = newBuff.BaseDuration;
             var now = DateTime.UtcNow;
             StartTime = now;
@@ -172,7 +206,10 @@ public class Buff
             // Обновляем Duration в зависимости от правила стекинга
             if (Template.StackRule == BuffStackRule.Extend)
             {
-                Duration = newBuff.Duration + (int)remaining;
+                Duration = (int)Math.Min((long)newBuff.Duration + (long)Math.Max(0, remaining),
+                    Template.MaxLifeTime > 0 ? Template.MaxLifeTime : int.MaxValue);
+                if (Stack < Template.MaxStack)
+                    ++Stack;
             }
             else
             {
@@ -193,40 +230,33 @@ public class Buff
         }
     }
 
-    public void Exit(bool replace = false)
+    public void Exit(bool replace = false) => Finish(replace, expired: false);
+
+    private void Finish(bool replace, bool expired)
     {
-        if (State == EffectState.Finished)
+        if (Interlocked.Exchange(ref _finished, 1) != 0)
             return;
 
-        if (State != EffectState.Created)
+        State = EffectState.Finished;
+        InUse = false;
+        try
         {
-            State = EffectState.Finishing;
-            ScheduleEffect(replace);
+            if (expired)
+                Events.OnTimeout(this, new OnTimeoutArgs());
+            else
+                Events.OnDispelled(this, new OnDispelledArgs());
         }
-        else
+        finally
         {
-            State = EffectState.Finishing;
-        }
-    }
-
-    private void StopEffectTask(bool replace)
-    {
-        lock (_lock)
-        {
-            Events.OnTimeout(this, new OnTimeoutArgs());
+            SyncSourceDeathSubscription();
+            _aura?.End();
             Triggers.UnsubscribeEvents();
             Owner.Buffs.RemoveEffect(this);
             Template.Dispel(Caster, Owner, this, replace);
-
             if (Template.FactionId > 0 && Owner is NPChar.Npc npc)
-            {
                 npc.SetFaction(npc.Template.FactionId);
-            }
-            else if (Template.FactionId > 0 && Owner is Unit owner)
-            {
-                owner.SetFaction(saveFactions[owner.Id]);
-                saveFactions.Remove(owner.Id);
-            }
+            else if (Template.FactionId > 0 && Owner is Unit owner && saveFactions.Remove(owner.Id, out var original))
+                owner.SetFaction(original);
         }
     }
 
@@ -239,8 +269,7 @@ public class Buff
             ScheduleEffect(false);
         else if (State != EffectState.Finished)
         {
-            State = EffectState.Finishing;
-            StopEffectTask(false);
+            Exit();
         }
     }
 
@@ -279,9 +308,12 @@ public class Buff
     /// </summary>
     public int ConsumeCharge(int value)
     {
+        var consumed = Math.Min(Math.Max(0, value), Charge);
         var newCharge = Math.Max(0, Charge - value);
         value = Math.Max(0, value - Charge);
         Charge = newCharge;
+        if (consumed > 0)
+            Events.Absorbed(this, new OnAbsorbedArgs(consumed));
 
         if (Charge <= 0)
         {

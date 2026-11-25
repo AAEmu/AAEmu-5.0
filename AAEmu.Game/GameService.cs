@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
@@ -197,7 +197,6 @@ public sealed class GameService : IHostedService, IDisposable
         CashShopManager.Instance.Initialize();
         GameDataManager.Instance.PostLoadGameData();
         RadarManager.Instance.Initialize();
-        ManaRegenManager.Instance.Initialize();
         PublicFarmManager.Instance.Initialize();
 
         // Pre-warm terrain cells around players on a background thread so fast vehicles
@@ -263,6 +262,7 @@ public sealed class GameService : IHostedService, IDisposable
 
         Doodad.ProcessPendingOperations(true);
         TickManager.Instance.Stop();
+        AIManager.Instance.Stop();
         TimeManager.Instance.Stop();
 
         ClientFileManager.ClearSources();

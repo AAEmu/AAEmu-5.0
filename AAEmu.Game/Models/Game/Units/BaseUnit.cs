@@ -32,8 +32,8 @@ public class BaseUnit : GameObject, IBaseUnit
     public CombatBuffs CombatBuffs { get; set; }
     public object ChargeLock { get; set; }
 
-    /// <summary>Shortcut to the World this unit belongs to (by zone).</summary>
-    public World.World ParentWorld => WorldManager.Instance.GetWorldByZone(Transform.ZoneId);
+    /// <summary>The live world copy containing this unit. Multiple copies can use the same zone ID.</summary>
+    public World.World ParentWorld => WorldManager.Instance.FindWorld(Transform.WorldId);
 
     /// <summary>
     /// The loot container for items dropped by this unit

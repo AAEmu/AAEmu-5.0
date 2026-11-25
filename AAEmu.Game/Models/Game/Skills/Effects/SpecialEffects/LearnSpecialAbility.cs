@@ -1,5 +1,6 @@
-﻿using System;
+using System;
 
+using AAEmu.Game.Core.Packets.G2C;
 using AAEmu.Game.Models.Game.Char;
 using AAEmu.Game.Models.Game.Units;
 
@@ -20,7 +21,24 @@ public class LearnSpecialAbility : SpecialEffectAction
         int value3,
         int value4, int value5, int value6, int value7)
     {
-        // TODO ...
-        if (caster is Character) { Logger.Debug("Special effects: LearnSpecialAbility value1 {0}, value2 {1}, value3 {2}, value4 {3}", value1, value2, value3, value4); }
+        if (skill == null || skill.Cancelled)
+            return;
+        if (caster is Character character && ReferenceEquals(target, caster) &&
+            casterObj is SkillCasterUnit unit && unit.ObjId == character.ObjId &&
+            skillObject is SkillObjectUnk18 { Ability: (int)AbilityType.Predator or (int)AbilityType.Trooper } choice)
+        {
+            foreach (var effect in skill.Template.Effects)
+            {
+                if (effect.Template is not SpecialEffect { SpecialEffectTypeId: SpecialType.LearnSpecialAbility })
+                    continue;
+                if (character.Abilities?.TryLearnSpecialAbility((AbilityType)choice.Ability, effect.ConsumeItemId, effect.ConsumeItemCount) == true)
+                {
+                    character.SendPacket(new SCSpecialAbilityActivedPacket((AbilityType)choice.Ability));
+                    return;
+                }
+                break;
+            }
+        }
+        skill.Cancelled = true;
     }
 }

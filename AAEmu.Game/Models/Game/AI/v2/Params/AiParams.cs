@@ -10,6 +10,36 @@ namespace AAEmu.Game.Models.Game.AI.v2.Params;
 // TODO : Load this!!
 public class AiParams
 {
+    public float RoamingMinDistance { get; private set; } = 1f;
+    public float RoamingMaxDistance { get; private set; } = 6f;
+
+    internal void ReadRoamingDistances(string parameters)
+    {
+        float minimum = 1f, maximum = 6f;
+        foreach (var row in parameters.AsSpan().EnumerateLines())
+        {
+            var line = row.Trim();
+            var equals = line.IndexOf('=');
+            if (equals < 0)
+                continue;
+            var name = line[..equals].Trim();
+            if (!(name.SequenceEqual("roamingMinDist") || name.SequenceEqual("roamingMaxDist")))
+                continue;
+            var value = line[(equals + 1)..].Trim();
+            var end = value.IndexOfAny(',', ';');
+            if (end >= 0)
+                value = value[..end];
+            if (!float.TryParse(value, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var distance) || !float.IsFinite(distance))
+                continue;
+            if (name.SequenceEqual("roamingMinDist"))
+                minimum = distance;
+            else
+                maximum = distance;
+        }
+        RoamingMinDistance = MathF.Max(1f, minimum);
+        RoamingMaxDistance = MathF.Max(RoamingMinDistance + 1f, maximum);
+    }
     // should be in float: AlertDuration, MeleeAttackRange, TimeRange, SkillDelay, Delay : found in npc_ai_params
     public float AlertDuration { get; set; } = 3f;
     public bool AlertToAttack { get; set; } = true;

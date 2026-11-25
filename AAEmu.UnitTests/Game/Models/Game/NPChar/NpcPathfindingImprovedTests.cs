@@ -1,13 +1,18 @@
-﻿using System.Numerics;
+using System.IO;
+using System.Numerics;
 using System.Reflection;
 using AAEmu.Commons.Network;
 using AAEmu.Game.Core.Managers;
 using AAEmu.Game.Core.Managers.World;
 using AAEmu.Game.Core.Packets.G2C;
 using AAEmu.Game.Models;
+using AAEmu.Game.Models.CryEngine.Loaders;
+using AAEmu.Game.Models.CryEngine.Mission;
+using AAEmu.Game.Models.CryEngine.Readers;
 using AAEmu.Game.Models.Game;
 using AAEmu.Game.Models.Game.AI.v2.AiCharacters;
 using AAEmu.Game.Models.Game.AI.v2.Behaviors.Common;
+using AAEmu.UnitTests.Game.Models.Game.Ai;
 using AAEmu.Game.Models.Game.Models;
 using AAEmu.Game.Models.Game.NPChar;
 using AAEmu.Game.Models.Game.Units.Movements;
@@ -15,20 +20,22 @@ using AAEmu.Game.Models.Game.World;
 using AAEmu.Game.Physics;
 // PhysicsManager is in AAEmu.Game.Core.Managers.World (re-imported above)
 
-using Jitter2.LinearMath;
+using AAEmu.Geometry;
 using Moq;
 using Xunit;
 using InstanceWorld = AAEmu.Game.Models.Game.World.World;
 
 // Target adaptation notes:
 // Source tests use WorldInstance(template, 0, true, id) — target uses World directly.
-// Source tests set _parentWorld field — target's Npc.ParentWorld is a computed property
-// from WorldManager.GetWorldByZone(Transform.ZoneId). Tests must register the world
-// in WorldManager._worlds and _worldIdByZoneId, and set Transform.ZoneId accordingly.
+// The target resolves NPCs through Transform.WorldId and keeps their zones separately.
 // Source tests set Transform._instanceId — this field exists in target Transform.
 
 namespace AAEmu.UnitTests.Game.Models.Game.NPChar;
 
+[CollectionDefinition(nameof(NpcPathfindingImprovedTests), DisableParallelization = true)]
+public sealed class NpcPathfindingWorldCollection;
+
+[Collection(nameof(NpcPathfindingImprovedTests))]
 public sealed class NpcPathfindingImprovedTests : IDisposable
 {
     private static int s_nextId = 19000;
@@ -44,12 +51,12 @@ public sealed class NpcPathfindingImprovedTests : IDisposable
     {
         var worldsField = typeof(WorldManager).GetField("_worlds", BindingFlags.Instance | BindingFlags.NonPublic);
         var zoneField = typeof(WorldManager).GetField("_worldIdByZoneId", BindingFlags.Instance | BindingFlags.NonPublic);
-        var worlds = worldsField?.GetValue(WorldManager.Instance) as Dictionary<uint, InstanceWorld>;
+        var worlds = worldsField?.GetValue(WorldManager.Instance) as System.Collections.Concurrent.ConcurrentDictionary<uint, InstanceWorld>;
         var zoneMap = zoneField?.GetValue(WorldManager.Instance) as Dictionary<uint, uint>;
 
         foreach (var id in _registeredWorldIds)
         {
-            worlds?.Remove(id);
+            worlds?.TryRemove(id, out _);
             // Remove zone mapping entries that pointed to this world id
             if (zoneMap != null)
             {
@@ -68,12 +75,34 @@ public sealed class NpcPathfindingImprovedTests : IDisposable
 
     private static uint GetNextId() => (uint)Interlocked.Increment(ref s_nextId);
 
+    [Fact]
+    public void ParentWorld_UsesDungeonCopyWhenZoneBelongsToTemplateWorld()
+    {
+        var original = CreateWorld(0);
+        var copy = CreateWorld(0);
+        var npc = new Npc();
+        SetTransformZoneId(npc, original.Id);
+        npc.Transform.WorldId = copy.Id;
+        Assert.Same(copy, npc.ParentWorld);
+    }
+
     [Theory]
-    [InlineData(1.8f)]
-    [InlineData(2.2f)]
-    public void RoamingMovement_PublishesWalkAtModelSpeed(float walkSpeed)
+    [InlineData(1.8f, 0f)]
+    [InlineData(2.2f, 0f)]
+    [InlineData(2.2f, 0.4f)]
+    public void RoamingMovement_PublishesWalkAtModelSpeedAndResolvedHeight(float walkSpeed, float stepHeight)
     {
         var world = CreateWorld(0f);
+        if (stepHeight > 0f)
+        {
+            var physics = new PhysicsManager { SimulationWorld = world };
+            physics.Initialize();
+            world.Physics = physics;
+            var step = CollisionMesh.Build([new(20.1f, 19f, stepHeight), new(23f, 19f, stepHeight), new(20.1f, 23f, stepHeight)], [0, 1, 2]);
+            var collision = StaticCollision.FromInstances([(step, Matrix4x4.Identity)]);
+            physics.StaticGeometryIndex.GeometryAt = (_, _) => collision;
+        }
+
         var npc = new Mock<Npc>();
         npc.SetupGet(x => x.BaseMoveSpeed).Returns(walkSpeed);
         npc.SetupGet(x => x.MoveSpeedMul).Returns(1f);
@@ -116,6 +145,9 @@ public sealed class NpcPathfindingImprovedTests : IDisposable
 
         Assert.Equal(5, move.ActorFlags);
         Assert.Equal(GameStanceType.Relaxed, move.Stance);
+        Assert.Equal(stepHeight, move.Z, 2);
+        Assert.Equal(stepHeight, npc.Object.Transform.Local.Position.Z, 2);
+        Assert.Equal(stepHeight, ai.HeightState.LastResolvedZ, 2);
         var velocity = MathF.Sqrt(move.VelX * move.VelX + move.VelY * move.VelY) * (60f / short.MaxValue);
         Assert.InRange(velocity, walkSpeed - 0.003f, walkSpeed + 0.003f);
     }
@@ -159,16 +191,18 @@ public sealed class NpcPathfindingImprovedTests : IDisposable
             Template = template,
             CellX = template.CellX,
             CellY = template.CellY,
+            HeightMaps = heightMap,
+            HeightMaxCoefficient = template.HeightMaxCoefficient,
             OceanLevel = 100f
         };
 
         // Register in WorldManager so ParentWorld lookup works
         var worldsField = typeof(WorldManager).GetField("_worlds", BindingFlags.Instance | BindingFlags.NonPublic);
         Assert.NotNull(worldsField);
-        var worlds = worldsField!.GetValue(WorldManager.Instance) as Dictionary<uint, InstanceWorld>;
+        var worlds = worldsField!.GetValue(WorldManager.Instance) as System.Collections.Concurrent.ConcurrentDictionary<uint, InstanceWorld>;
         if (worlds == null)
         {
-            worlds = new Dictionary<uint, InstanceWorld>();
+            worlds = new System.Collections.Concurrent.ConcurrentDictionary<uint, InstanceWorld>();
             worldsField.SetValue(WorldManager.Instance, worlds);
         }
         worlds[worldId] = world;
@@ -189,6 +223,7 @@ public sealed class NpcPathfindingImprovedTests : IDisposable
 
     private static void SetTransformZoneId(Npc npc, uint zoneId)
     {
+        npc.Transform.WorldId = zoneId;
         // Set the _zoneId field directly to bypass OnZoneChange side-effects in tests
         var zoneIdField = typeof(AAEmu.Game.Models.Game.World.Transform.Transform)
             .GetField("_zoneId", BindingFlags.Instance | BindingFlags.NonPublic);
@@ -283,7 +318,7 @@ public sealed class NpcPathfindingImprovedTests : IDisposable
             0,
             0,
             new FakeStaticGeometryEntry(
-                new JBoundingBox(new JVector(4f, 0f, 4f), new JVector(6f, 3f, 6f))));
+                new GeometryBounds(new Vector3(4f, 0f, 4f), new Vector3(6f, 3f, 6f))));
 
         var npc = new Npc();
         SetTransformZoneId(npc, world.Id);
@@ -321,9 +356,10 @@ public sealed class NpcPathfindingImprovedTests : IDisposable
 
     #region TryResolveStaticCollisionFallbackForWorldMesh
 
-    [Fact(Skip = "Requires ModelManager initialized — NullReferenceException in GetActorModel when ModelManager not loaded")]
+    [Fact]
     public void TryResolveStaticCollisionFallbackForWorldMesh_StaticWall_ReturnsSidestep()
     {
+        using var actorModel = new ActorModelFixture(17, new ActorModel { Id = 5, Radius = 0.5f, Height = 1.8f });
         var world = CreateWorld(0f);
         var physics = new PhysicsManager { SimulationWorld = world };
         physics.Initialize();
@@ -334,25 +370,50 @@ public sealed class NpcPathfindingImprovedTests : IDisposable
             0,
             0,
             new FakeStaticGeometryEntry(
-                new JBoundingBox(new JVector(1.6f, 0f, -0.5f), new JVector(1.9f, 3f, 0.5f)),
+                // Physics coordinates use Y for elevation and Z for world Y.
+                new GeometryBounds(new Vector3(17.6f, -0.5f, 15f), new Vector3(17.6f, 2f, 19f)),
                 [
-                    new JTriangle(new JVector(1.6f, 0f, -0.5f), new JVector(1.6f, 3f, -0.5f), new JVector(1.6f, 0f, 0.5f)),
-                    new JTriangle(new JVector(1.6f, 3f, -0.5f), new JVector(1.6f, 3f, 0.5f), new JVector(1.6f, 0f, 0.5f))
+                    new CollisionTriangle(new Vector3(17.6f, -0.5f, 15f), new Vector3(17.6f, 2f, 15f), new Vector3(17.6f, -0.5f, 19f)),
+                    new CollisionTriangle(new Vector3(17.6f, 2f, 15f), new Vector3(17.6f, 2f, 19f), new Vector3(17.6f, -0.5f, 19f))
                 ]));
 
-        var npc = new Npc();
+        var start = new Vector3(16f, 16f, 0f);
+        var goal = new Vector3(19.5f, 16f, 0f);
+        var npc = new Npc { ModelId = 17, Template = new NpcTemplate { ModelId = 17, Scale = 1f } };
         SetTransformZoneId(npc, world.Id);
         SetNonPublicField(npc, "_pathfindingConfig", new NpcPathfindingConfig { PassRadius = 0.5f, MinModelSize = 0.5f });
-        npc.Transform.Local.Position = new Vector3(0f, 0f, 0f);
+        npc.Transform.Local.Position = start;
 
-        var found = InvokeTryResolveStaticCollisionFallbackForWorldMesh(
-            npc,
-            new Vector3(0f, 0f, 0f),
-            new Vector3(3.5f, 0f, 0f),
-            out var adjusted);
+        Assert.Equal(0.5f, npc.ModelSize);
+        Assert.True(world.IsStaticCollisionSegmentBlocked(start, goal, 1f, out _));
+        var found = InvokeTryResolveStaticCollisionFallbackForWorldMesh(npc, start, goal, out var adjusted);
 
         Assert.True(found);
-        Assert.True(MathF.Abs(adjusted.Y) > 0.25f);
+        Assert.True(MathF.Abs(adjusted.Y - start.Y) > 0.25f);
+        Assert.False(world.IsStaticCollisionSegmentBlocked(start, adjusted, 1f, out _));
+    }
+
+    private sealed class ActorModelFixture : IDisposable
+    {
+        private readonly ModelManager _manager = ModelManager.Instance;
+        private readonly FieldInfo _types = typeof(ModelManager).GetField("_modelTypes", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        private readonly FieldInfo _models = typeof(ModelManager).GetField("_models", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        private readonly object _previousTypes;
+        private readonly object _previousModels;
+
+        public ActorModelFixture(uint modelId, ActorModel model)
+        {
+            _previousTypes = _types.GetValue(_manager);
+            _previousModels = _models.GetValue(_manager);
+            _types.SetValue(_manager, new Dictionary<uint, ModelType> { [modelId] = new() { Id = modelId, SubType = "ActorModel", SubId = model.Id } });
+            _models.SetValue(_manager, new Dictionary<string, Dictionary<uint, Model>> { ["ActorModel"] = new() { [model.Id] = model } });
+        }
+
+        public void Dispose()
+        {
+            _models.SetValue(_manager, _previousModels);
+            _types.SetValue(_manager, _previousTypes);
+        }
     }
 
     [Fact]
@@ -394,25 +455,148 @@ public sealed class NpcPathfindingImprovedTests : IDisposable
 
     private sealed class FakeStaticGeometryEntry : IStaticGeometryEntry
     {
-        private readonly List<JTriangle> _triangles;
+        private readonly List<CollisionTriangle> _triangles;
 
-        public FakeStaticGeometryEntry(JBoundingBox worldAabb)
+        public FakeStaticGeometryEntry(GeometryBounds worldAabb)
         {
             WorldAabb = worldAabb;
             _triangles = [];
         }
 
-        public FakeStaticGeometryEntry(JBoundingBox worldAabb, List<JTriangle> triangles)
+        public FakeStaticGeometryEntry(GeometryBounds worldAabb, List<CollisionTriangle> triangles)
         {
             WorldAabb = worldAabb;
             _triangles = triangles;
         }
 
-        public JBoundingBox WorldAabb { get; }
+        public GeometryBounds WorldAabb { get; }
 
-        public List<JTriangle> GetTransformedTriangles()
+        public List<CollisionTriangle> GetTransformedTriangles()
         {
             return _triangles;
         }
     }
+
+    #region Regression: forbidden footprints, descents, walker scope
+
+    [Fact]
+    public void GroundStep_IntoForbiddenFootprint_WithSupport_IsWalkable()
+    {
+        var world = CreateWorld(0f);
+        AddGroundPlane(world, 0f);
+        AddForbiddenPolygon(world, new Vector3(25f, 15f, 0f), new Vector3(35f, 25f, 0f));
+
+        var npc = CreateRoamingNpc(world, new Vector3(24.9f, 20f, 0f), new Vector3(30f, 20f, 0f));
+        RunWalkStep(npc, new Vector3(30f, 20f, 0f));
+
+        Assert.True(npc.Object.Transform.Local.Position.X > 24.95f,
+            "a supported ground step into a forbidden footprint must not be vetoed");
+    }
+
+    [Fact]
+    public void GroundStep_DescentBeyondStepDelta_WithSupport_IsAllowed()
+    {
+        var world = CreateWorld(0f);
+        var physics = new PhysicsManager { SimulationWorld = world };
+        physics.Initialize();
+        world.Physics = physics;
+        var ground = CollisionMesh.Build(
+            [new(0f, 0f, 0f), new(40f, 0f, 0f), new(40f, 40f, 0f), new(0f, 40f, 0f)],
+            [0, 1, 2, 0, 2, 3]);
+        var floor = CollisionMesh.Build(
+            [new(15f, 15f, 2f), new(21f, 15f, 2f), new(21f, 25f, 2f), new(15f, 25f, 2f)],
+            [0, 1, 2, 0, 2, 3]);
+        physics.StaticGeometryIndex.GeometryAt = (_, _) => StaticCollision.FromInstances(
+            [(ground, Matrix4x4.Identity), (floor, Matrix4x4.Identity)]);
+
+        var npc = CreateRoamingNpc(world, new Vector3(20.9f, 20f, 2f), new Vector3(30f, 20f, 0f));
+        npc.Object.Ai.HeightState.SwitchToInteriorFloor(2f, 2f);
+        RunWalkStep(npc, new Vector3(30f, 20f, 0f));
+
+        var pos = npc.Object.Transform.Local.Position;
+        Assert.True(pos.X > 20.95f, "the descent step must not be blocked");
+        Assert.Equal(0f, pos.Z, 2);
+    }
+
+    [Fact]
+    public void UsesWalkerCollision_ScopedToWalkBehaviors()
+    {
+        var world = CreateWorld(0f);
+        var npc = new Npc { Template = new NpcTemplate(), Hp = 1 };
+        SetTransformZoneId(npc, world.Id);
+        var ai = new TestNpcAi { Owner = npc };
+        npc.Ai = ai;
+
+        SetNonPublicField(ai, "_currentBehavior", new RoamingBehavior { Ai = ai });
+        Assert.True(npc.UsesWalkerCollision);
+
+        SetNonPublicField(ai, "_currentBehavior", new AttackBehavior { Ai = ai });
+        Assert.False(npc.UsesWalkerCollision);
+    }
+
+    private static void AddGroundPlane(InstanceWorld world, float z)
+    {
+        var physics = new PhysicsManager { SimulationWorld = world };
+        physics.Initialize();
+        world.Physics = physics;
+        var ground = CollisionMesh.Build(
+            [new(0f, 0f, z), new(40f, 0f, z), new(40f, 40f, z), new(0f, 40f, z)],
+            [0, 1, 2, 0, 2, 3]);
+        physics.StaticGeometryIndex.GeometryAt = (_, _) => StaticCollision.FromInstances([(ground, Matrix4x4.Identity)]);
+    }
+
+    private static void AddForbiddenPolygon(InstanceWorld world, Vector3 min, Vector3 max)
+    {
+        var zoneId = world.Id;
+        var template = world.Template;
+        template.ZoneKeyByRegions = new uint[,] { { zoneId } };
+        var reader = new AreasMissionReader(new MemoryStream(new byte[64]), zoneId);
+        reader.ForbiddenAreasList.Add(new AiShape(zoneId)
+        {
+            Points = [new(min.X, min.Y, 0f), new(max.X, min.Y, 0f), new(max.X, max.Y, 0f), new(min.X, max.Y, 0f)]
+        });
+        var loader = new BaseBaiLoader(template);
+        loader.AreasMissionReaders.Add(reader);
+        template.ZoneBaiLoader[zoneId] = loader;
+    }
+
+    private static Mock<Npc> CreateRoamingNpc(InstanceWorld world, Vector3 start, Vector3 target)
+    {
+        var npc = new Mock<Npc>();
+        npc.SetupGet(x => x.BaseMoveSpeed).Returns(2.2f);
+        npc.SetupGet(x => x.MoveSpeedMul).Returns(1f);
+        npc.SetupGet(x => x.Events).CallBase();
+        npc.Object.Template = new NpcTemplate();
+        npc.Object.Hp = 1;
+        npc.Object.DisabledSetPosition = true;
+        npc.Object.CurrentGameStance = GameStanceType.Relaxed;
+        npc.Object.Transform.Local.SetPosition(start.X, start.Y, start.Z);
+        SetTransformZoneId(npc.Object, world.Id);
+        var ai = new BigMonsterRoamingAiCharacter { Owner = npc.Object };
+        npc.Object.Ai = ai;
+        var roaming = new RoamingBehavior { Ai = ai };
+        SetNonPublicField(roaming, "_targetRoamPosition", target);
+        SetNonPublicField(ai, "_currentBehavior", roaming);
+        return npc;
+    }
+
+    private static void RunWalkStep(Mock<Npc> npc, Vector3 target)
+    {
+        var skillManager = SkillManager.Instance;
+        var taggedBuffs = typeof(SkillManager).GetField("_taggedBuffs", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var previousTags = taggedBuffs.GetValue(skillManager);
+        try
+        {
+            if (previousTags == null)
+                taggedBuffs.SetValue(skillManager, new Dictionary<uint, List<uint>>());
+            npc.Object.WalkTowards(target, 0.275f, 0.125f, 1f);
+        }
+        finally
+        {
+            if (previousTags == null)
+                taggedBuffs.SetValue(skillManager, null);
+        }
+    }
+
+    #endregion
 }

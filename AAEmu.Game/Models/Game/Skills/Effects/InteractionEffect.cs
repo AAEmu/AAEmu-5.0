@@ -47,7 +47,7 @@ public class InteractionEffect : EffectTemplate
             //character.Quests.OnInteraction(WorldInteraction, target);
             // инициируем событие
             //Task.Run(() => QuestManager.Instance.DoInteractionEvents((Character)caster, target.TemplateId));
-            QuestManager.Instance.DoDoodadInteractionEvents((Character)caster, (Character)caster, target.TemplateId);
+            QuestManager.Instance.DoDoodadInteractionEvents(character, character, doodad.TemplateId, WorldInteraction);
 
             // HackFix
             //ID=3710 Wanted

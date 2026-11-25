@@ -1,4 +1,4 @@
-﻿using AAEmu.Game.Models.Game.Skills.Templates;
+using AAEmu.Game.Models.Game.Skills.Templates;
 
 namespace AAEmu.Game.Models.Game.Skills.Buffs;
 
@@ -19,7 +19,7 @@ public class BuffTriggerTemplate
     public bool CheckTagSrcInOwner { get; set; }
     public bool CheckTagSrcInSource { get; set; }
     public bool CheckTagSrcInTarget { get; set; }
-    public uint DelayTime { get; set; }
+    public int DelayTime { get; set; }
     public uint OwnerBuffTagId { get; set; }
     public uint OwnerNoBuffTagId { get; internal set; }
     public uint SourceAgentId { get; set; }

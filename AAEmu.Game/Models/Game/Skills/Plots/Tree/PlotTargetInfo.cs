@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 
 using AAEmu.Commons.Utils;
@@ -17,6 +18,9 @@ namespace AAEmu.Game.Models.Game.Skills.Plots.Tree;
 
 public class PlotTargetInfo
 {
+    private PlotTargetInfo _previousEvent;
+    private ImmutableDictionary<(BaseUnit Source, BaseUnit Target), (SkillHitType Hit, bool Prepared)> _combatHits;
+
     public BaseUnit Source { get; set; }
     private BaseUnit PreviousSource { get; set; }
     public BaseUnit Target { get; set; }
@@ -30,13 +34,52 @@ public class PlotTargetInfo
         PreviousTarget = state.Target;
     }
 
-    public PlotTargetInfo(BaseUnit source, BaseUnit target)
+    public PlotTargetInfo(BaseUnit source, BaseUnit target) : this(source, target, null)
     {
+    }
+
+    internal PlotTargetInfo(BaseUnit source, BaseUnit target, PlotTargetInfo previousEvent)
+    {
+        _previousEvent = previousEvent;
         EffectedTargets = new List<BaseUnit>();
         PreviousSource = source;
         PreviousTarget = target;
         Source = source;
         Target = target;
+    }
+
+    internal bool TryGetCombatHit(BaseUnit source, BaseUnit target, out SkillHitType hit, bool preparedOnly = false)
+    {
+        InheritCombatHits();
+        if (_combatHits != null && _combatHits.TryGetValue((source, target), out var result) &&
+            (!preparedOnly || result.Prepared))
+        {
+            hit = result.Hit;
+            return true;
+        }
+        hit = SkillHitType.Invalid;
+        return false;
+    }
+
+    internal void SetCombatHit(BaseUnit source, BaseUnit target, SkillHitType hit, bool prepared = false)
+    {
+        InheritCombatHits();
+        _combatHits = (_combatHits ?? ImmutableDictionary<(BaseUnit, BaseUnit), (SkillHitType, bool)>.Empty)
+            .SetItem((source, target), (hit, prepared));
+    }
+
+    // Children may already be scheduled while their parent's effects are still in the execution queue.
+    // Share its completed result map and release the event chain, including in looping channel plots.
+    internal void InheritCombatHits()
+    {
+        if (_previousEvent == null)
+            return;
+
+        var parent = _previousEvent;
+        while (parent._previousEvent != null)
+            parent = parent._previousEvent;
+        _combatHits = parent._combatHits;
+        _previousEvent = null;
     }
 
     public void UpdateTargetInfo(PlotEventTemplate template, PlotState state)

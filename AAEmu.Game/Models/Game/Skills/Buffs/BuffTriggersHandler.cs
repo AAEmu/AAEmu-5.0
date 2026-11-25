@@ -1,193 +1,92 @@
-﻿using System.Collections.Generic;
 using AAEmu.Game.Core.Managers;
 using AAEmu.Game.Models.Game.Skills.Buffs.Triggers;
-using NLog;
+using AAEmu.Game.Models.Game.Units;
 
 namespace AAEmu.Game.Models.Game.Skills.Buffs;
 
-public class BuffTriggersHandler
+public class BuffTriggersHandler(Buff buff)
 {
-    private static Logger Logger { get; } = LogManager.GetCurrentClassLogger();
-    private Buff _owner;
-    private List<BuffTrigger> _triggers;
-
-    public BuffTriggersHandler(Buff buff)
-    {
-        _triggers = new List<BuffTrigger>();
-        _owner = buff;
-    }
+    private readonly List<BuffTrigger> _triggers = [];
 
     public void SubscribeEvents()
     {
-        uint buffId = _owner.Template.BuffId;
-
-        var triggerTemplates = SkillManager.Instance.GetBuffTriggerTemplates(buffId);
-
-        foreach (var triggerTemplate in triggerTemplates)
+        foreach (var row in SkillManager.Instance.GetBuffTriggerTemplates(buff.Template.Id))
         {
-            BuffTrigger trigger = null;
-            switch (triggerTemplate.Kind)
+            var trigger = new BuffTrigger(buff, row);
+            if (row.Kind == BuffEventTriggerKind.Time)
             {
-                case Buffs.BuffEventTriggerKind.Attack:
-                    trigger = new AttackBuffTrigger(_owner, triggerTemplate);
-                    _owner.Caster.Events.OnAttack += trigger.Execute;
-                    _triggers.Add(trigger);
-                    break;
-                case Buffs.BuffEventTriggerKind.Attacked:
-                    break;
-                case Buffs.BuffEventTriggerKind.Damage:
-                    trigger = new DamageBuffTrigger(_owner, triggerTemplate);
-                    _owner.Caster.Events.OnDamage += trigger.Execute;
-                    _triggers.Add(trigger);
-                    break;
-                case Buffs.BuffEventTriggerKind.Damaged:
-                    trigger = new DamagedBuffTrigger(_owner, triggerTemplate);
-                    _owner.Caster.Events.OnDamaged += trigger.Execute;
-                    _triggers.Add(trigger);
-                    break;
-                case Buffs.BuffEventTriggerKind.Dispelled:
-                    trigger = new DispelledBuffTrigger(_owner, triggerTemplate);
-                    _owner.Events.OnDispelled += trigger.Execute;
-                    _triggers.Add(trigger);
-                    break;
-                case Buffs.BuffEventTriggerKind.Timeout:
-                    trigger = new BuffTrigger(_owner, triggerTemplate);
-                    _owner.Events.OnTimeout += trigger.Execute;
-                    _triggers.Add(trigger);
-                    break;
-                case Buffs.BuffEventTriggerKind.DamagedMelee:
-                    trigger = new DamagedBuffTrigger(_owner, triggerTemplate);
-                    _owner.Caster.Events.OnDamagedMelee += trigger.Execute;
-                    _triggers.Add(trigger);
-                    break;
-                case Buffs.BuffEventTriggerKind.DamagedRanged:
-                    trigger = new DamagedBuffTrigger(_owner, triggerTemplate);
-                    _owner.Caster.Events.OnDamagedRanged += trigger.Execute;
-                    _triggers.Add(trigger);
-                    break;
-                case Buffs.BuffEventTriggerKind.DamagedSpell:
-                    trigger = new DamagedBuffTrigger(_owner, triggerTemplate);
-                    _owner.Caster.Events.OnDamagedSpell += trigger.Execute;
-                    _triggers.Add(trigger);
-                    break;
-                case Buffs.BuffEventTriggerKind.DamagedSiege:
-                    trigger = new DamagedBuffTrigger(_owner, triggerTemplate);
-                    _owner.Caster.Events.OnDamagedSiege += trigger.Execute;
-                    _triggers.Add(trigger);
-                    break;
-                case Buffs.BuffEventTriggerKind.Landing:
-                    break;
-                case Buffs.BuffEventTriggerKind.Started:
-                    trigger = new StartedBuffTrigger(_owner, triggerTemplate);
-                    _owner.Events.OnBuffStarted += trigger.Execute;
-                    _triggers.Add(trigger);
-                    break;
-                case Buffs.BuffEventTriggerKind.RemoveOnMove:
-                    break;
-                case Buffs.BuffEventTriggerKind.ChannelingCancel:
-                    break;
-                case Buffs.BuffEventTriggerKind.RemoveOnDamage:
-                    break;
-                case Buffs.BuffEventTriggerKind.Death:
-                    trigger = new BuffTrigger(_owner, triggerTemplate);
-                    _owner.Caster.Events.OnDeath += trigger.Execute;
-                    _triggers.Add(trigger);
-                    break;
-                case Buffs.BuffEventTriggerKind.Unmount:
-                    break;
-                case Buffs.BuffEventTriggerKind.Kill:
-                    break;
-                case Buffs.BuffEventTriggerKind.DamagedCollision:
-                    break;
-                case Buffs.BuffEventTriggerKind.Immotality:
-                    break;
-                case Buffs.BuffEventTriggerKind.Time:
-                    break;
-                case Buffs.BuffEventTriggerKind.KillAny:
-                    break;
-                default:
-                    break;
+                var offset = row.DelayTime < 0 ? (int)Math.Max(0L, (long)buff.Duration + row.DelayTime) : row.DelayTime;
+                trigger.Schedule(offset);
             }
-            if (trigger == null)
-            {
-                Logger.Trace("Unimplemented BuffTrigger[\"{0}\"]", triggerTemplate.Kind);
-            }
-            else
-            {
-                Logger.Trace("Subscribed BuffTrigger[\"{0}\"]", triggerTemplate.Kind);
-            }
+            else if (Wire(trigger, true))
+                _triggers.Add(trigger);
         }
     }
+
     public void UnsubscribeEvents()
     {
-        //TODO These invokes need to be moved to better locations
-        //TODO: Make sure this is when buff time runs out?
-        //Not sure if this is for expiration or for being dispelled aka Purged
-        _owner.Events.OnDispelled(_owner, new OnDispelledArgs());
         foreach (var trigger in _triggers)
-        {
-            switch (trigger.Template.Kind)
-            {
-                case Buffs.BuffEventTriggerKind.Attack:
-                    _owner.Caster.Events.OnAttack -= trigger.Execute;
-                    break;
-                case Buffs.BuffEventTriggerKind.Attacked:
-                    break;
-                case Buffs.BuffEventTriggerKind.Damage:
-                    _owner.Caster.Events.OnDamage -= trigger.Execute;
-                    break;
-                case Buffs.BuffEventTriggerKind.Damaged:
-                    _owner.Caster.Events.OnDamaged -= trigger.Execute;
-                    break;
-                case Buffs.BuffEventTriggerKind.Dispelled:
-                    _owner.Events.OnDispelled -= trigger.Execute;
-                    break;
-                case Buffs.BuffEventTriggerKind.Timeout:
-                    _owner.Events.OnTimeout -= trigger.Execute;
-                    break;
-                case Buffs.BuffEventTriggerKind.DamagedMelee:
-                    _owner.Caster.Events.OnDamagedMelee -= trigger.Execute;
-                    break;
-                case Buffs.BuffEventTriggerKind.DamagedRanged:
-                    _owner.Caster.Events.OnDamagedRanged -= trigger.Execute;
-                    break;
-                case Buffs.BuffEventTriggerKind.DamagedSpell:
-                    _owner.Caster.Events.OnDamagedSpell -= trigger.Execute;
-                    break;
-                case Buffs.BuffEventTriggerKind.DamagedSiege:
-                    _owner.Caster.Events.OnDamagedSiege -= trigger.Execute;
-                    break;
-                case Buffs.BuffEventTriggerKind.Landing:
-                    break;
-                case Buffs.BuffEventTriggerKind.Started:
-                    _owner.Events.OnBuffStarted -= trigger.Execute;
-                    break;
-                case Buffs.BuffEventTriggerKind.RemoveOnMove:
-                    break;
-                case Buffs.BuffEventTriggerKind.ChannelingCancel:
-                    break;
-                case Buffs.BuffEventTriggerKind.RemoveOnDamage:
-                    break;
-                case Buffs.BuffEventTriggerKind.Death:
-                    _owner.Caster.Events.OnDeath -= trigger.Execute;
-                    break;
-                case Buffs.BuffEventTriggerKind.Unmount:
-                    break;
-                case Buffs.BuffEventTriggerKind.Kill:
-                    break;
-                case Buffs.BuffEventTriggerKind.DamagedCollision:
-                    break;
-                case Buffs.BuffEventTriggerKind.Immotality:
-                    break;
-                case Buffs.BuffEventTriggerKind.Time:
-                    break;
-                case Buffs.BuffEventTriggerKind.KillAny:
-                    break;
-                default:
-                    break;
-            }
-        }
-
+            Wire(trigger, false);
         _triggers.Clear();
+    }
+
+    private bool Wire(BuffTrigger trigger, bool subscribe)
+    {
+        var events = buff.Events;
+        switch (trigger.Template.Kind)
+        {
+            case BuffEventTriggerKind.Started: Bind(ref events.OnBuffStarted, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.Timeout: Bind(ref events.OnTimeout, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.Dispelled: Bind(ref events.OnDispelled, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.Absorption: Bind(ref events.Absorbed, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.Any:
+                Bind(ref events.OnTimeout, trigger.Execute, subscribe);
+                Bind(ref events.OnDispelled, trigger.Execute, subscribe);
+                return true;
+            case BuffEventTriggerKind.RemoveNeedBuff:
+                if (subscribe) events.RequiredBuffLost += trigger.Execute;
+                else events.RequiredBuffLost -= trigger.Execute;
+                return true;
+            case BuffEventTriggerKind.UserCancel:
+                if (subscribe) events.UserCancelled += trigger.Execute;
+                else events.UserCancelled -= trigger.Execute;
+                return true;
+        }
+        if (buff.Owner is not Unit unit)
+            return false;
+        var owner = unit.Events;
+        switch (trigger.Template.Kind)
+        {
+            case BuffEventTriggerKind.Attack: Bind(ref owner.OnAttack, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.Attacked: Bind(ref owner.OnAttacked, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.Damage: Bind(ref owner.OnDamage, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.RemoveOnDamage:
+            case BuffEventTriggerKind.Damaged: Bind(ref owner.OnDamaged, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.DamagedMelee: Bind(ref owner.OnDamagedMelee, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.DamagedRanged: Bind(ref owner.OnDamagedRanged, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.DamagedSpell: Bind(ref owner.OnDamagedSpell, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.DamagedSiege: Bind(ref owner.OnDamagedSiege, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.DamagedCollision: Bind(ref owner.OnDamagedCollision, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.Landing: Bind(ref owner.OnLanding, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.RemoveOnMove: Bind(ref owner.OnMovement, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.ChannelingCancel: Bind(ref owner.OnChannelingCancel, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.Death: Bind(ref owner.OnDeath, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.Unmount: Bind(ref owner.OnUnmount, trigger.Execute, subscribe); return true;
+            case BuffEventTriggerKind.KillAny:
+            case BuffEventTriggerKind.Kill: Bind(ref owner.OnKill, trigger.Execute, subscribe); return true;
+            default: return false;
+        }
+    }
+
+    private static void Bind<T>(ref EventHandler<T> handlers, EventHandler<T> handler, bool subscribe)
+    {
+        EventHandler<T> current;
+        EventHandler<T> updated;
+        do
+        {
+            current = Volatile.Read(ref handlers);
+            updated = (EventHandler<T>)(subscribe ? Delegate.Combine(current, handler) : Delegate.Remove(current, handler));
+        }
+        while (!ReferenceEquals(Interlocked.CompareExchange(ref handlers, updated, current), current));
     }
 }

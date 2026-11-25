@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 
 using AAEmu.Game.Models.Game.Skills;
@@ -18,12 +18,15 @@ public interface IBuffs
     bool CheckDamageImmune(DamageType damageType);
     IEnumerable<Buff> GetAbsorptionEffects();
     void GetAllBuffs(List<Buff> goodBuffs, List<Buff> badBuffs, List<Buff> hiddenBuffs, bool includeAllPassives);
+    void RefreshFormPassives();
+    void SetToleranceStep(int family, int step);
     int GetBuffCountById(uint buffId);
     IEnumerable<Buff> GetBuffsRequiring(uint buffId);
     Buff GetEffectByIndex(uint index);
     Buff GetEffectByTemplate(BuffTemplate template);
     Buff GetEffectFromBuffId(uint id);
     List<Buff> GetEffectsByType(Type effectType);
+    (bool Frozen, bool DriveBlocked, bool TurnBlocked) GetShipControlRestrictions();
     bool HasEffectsMatchingCondition(Func<Buff, bool> predicate);
     void RemoveAllEffects();
     void RemoveBuff(uint buffId);

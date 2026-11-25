@@ -1,5 +1,4 @@
-﻿using System;
-using System.Linq;
+using System;
 
 using AAEmu.Game.Core.Managers;
 using AAEmu.Game.Core.Managers.World;
@@ -27,16 +26,14 @@ public class NpcSpawnerSpawnEffect : EffectTemplate
     {
         Logger.Info($"NpcSpawnerSpawnEffect: SpawnerId={SpawnerId}, LifeTime={LifeTime}, UseSummonerAggroTarget={UseSummonerAggroTarget}, ActivationState={ActivationState}");
 
-        var world = WorldManager.Instance.GetWorldByZone(caster.Transform.ZoneId);
-        var spawners = SpawnManager.Instance.GetNpcSpawner(SpawnerId, (byte)world.TemplateId);
+        var world = WorldManager.Instance.GetWorld(caster.Transform.WorldId);
+        var spawners = SpawnManager.Instance.GetNpcSpawnerForInstance(SpawnerId, world);
         if (spawners is not { Count: not 0 })
             Logger.Info($"NpcSpawnerSpawnEffect: SpawnerId={SpawnerId} not found in spawners.");
         else
         {
             foreach (var spawner in spawners)
             {
-                // spawn in the same world as for caster
-                spawner.Position.WorldId = caster.Transform.WorldId;
                 var npc = spawner.ForceSpawn(0);
                 if (npc == null)
                     continue;
@@ -53,8 +50,10 @@ public class NpcSpawnerSpawnEffect : EffectTemplate
                         if (units is not { Count: not 0 })
                             continue;
 
-                        foreach (var n in units.Where(n => npc.Ai.Owner.CanAttack(n)))
+                        foreach (var n in units)
                         {
+                            if (!npc.Ai.Owner.CanAttack(n))
+                                continue;
                             Logger.Info($"NpcSpawnerSpawnEffect: npc={n.TemplateId}:{npc.ObjId} attack the npc={npc.TemplateId}:{npc.ObjId}");
                             npc.Ai.Owner.AddUnitAggro(AggroKind.Damage, n, 1);
                             npc.Ai.OnAggroTargetChanged();

@@ -19,9 +19,8 @@ public class UseAutoAttackSkillTask : SkillTask
     private readonly Character _caster;
     private readonly Skill _mainhandSkill;
 
-    // Offhand auto-attack skill (id 3), cached lazily; whether it fires each tick is
-    // decided fresh in Execute() based on current offhand equipment.
-    private Skill _offhandSkill;
+    // The template is shared. Each swing owns its timeline and cooldown state.
+
     private SkillTemplate _offhandSkillTemplate;
 
     public UseAutoAttackSkillTask(Skill skill, Character caster) : base(skill)
@@ -63,7 +62,7 @@ public class UseAutoAttackSkillTask : SkillTask
         var skillObject = SkillObject.GetByType(SkillObjectType.None);
 
         // Fire mainhand attack
-        _mainhandSkill.Use(_caster, casterCaster, targetCaster, skillObject, true, out _);
+        new Skill(_mainhandSkill.Template, _caster).Use(_caster, casterCaster, targetCaster, skillObject, true, out _);
 
         // Dual-wield: fire the offhand swing too when an offhand weapon is equipped.
         var offhandSkill = ResolveOffhandSkill();
@@ -97,15 +96,12 @@ public class UseAutoAttackSkillTask : SkillTask
         if (offWeapon.HoldableTemplate?.SlotTypeId == (uint)EquipmentItemSlotType.Shield)
             return null;
 
-        if (_offhandSkill != null)
-            return _offhandSkill;
 
         _offhandSkillTemplate ??= SkillManager.Instance.GetSkillTemplate(3);
         if (_offhandSkillTemplate == null)
             return null;
 
-        _offhandSkill = new Skill(_offhandSkillTemplate);
-        return _offhandSkill;
+        return new Skill(_offhandSkillTemplate, _caster);
     }
 
     private void StopAutoAttack()

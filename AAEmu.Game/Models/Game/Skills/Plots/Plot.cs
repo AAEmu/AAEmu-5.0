@@ -1,4 +1,4 @@
-﻿using System.Threading.Tasks;
+using System.Threading.Tasks;
 using AAEmu.Game.Core.Packets.G2C;
 using AAEmu.Game.Models.Game.Char;
 using AAEmu.Game.Models.Game.Items.Actions;
@@ -17,18 +17,22 @@ public class Plot
 
     public PlotTree Tree { get; set; }
 
-    public async Task RunAsync(BaseUnit caster, SkillCaster casterCaster, BaseUnit target, SkillCastTarget targetCaster, SkillObject skillObject, Skill skill)
+    public Task RunAsync(BaseUnit caster, SkillCaster casterCaster, BaseUnit target, SkillCastTarget targetCaster, SkillObject skillObject, Skill skill)
     {
         if (caster is not Unit casterUnit)
-            return;
+            return Task.CompletedTask;
 
         var state = new PlotState(caster, casterCaster, target, targetCaster, skillObject, skill);
         casterUnit.ActivePlotState = state;
         skill.ActivePlotState = state;
-        // I am guessing we want to do something here to run it in a thread, or at least using Async
+        return Task.Run(() => RunTree(state));
+    }
+
+    private async Task RunTree(PlotState state)
+    {
         await Tree.ExecuteAsync(state);
 
-        if (casterCaster is SkillItem skillItem && caster is Character player && skillItem.SkillSourceItem != null)
+        if (state.CasterCaster is SkillItem skillItem && state.Caster is Character player && skillItem.SkillSourceItem != null)
         {
             // Trigger item use if not cancelled
             if (!state.CancellationRequested())

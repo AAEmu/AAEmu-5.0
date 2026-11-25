@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -24,24 +24,17 @@ public class SphereQuestManager : Singleton<SphereQuestManager>, ISphereQuestMan
     private Dictionary<uint, List<SphereQuest>> _sphereQuests;
 
     private readonly List<SphereQuestTrigger> _sphereQuestTriggers;
-    private List<SphereQuestTrigger> _addQueue;
-    private List<SphereQuestTrigger> _removeQueue;
-    private List<SphereQuestStarter> _questStartingSpheres;
-    private List<SphereQuestStarter> _questSpheresBasic;
-    // PlayerId, Pos
-    private Dictionary<uint, Vector3> _questStartingLastPositionChecks;
-
-    private object _addLock = new();
-    private object _remLock = new();
+    private readonly List<SphereQuestTrigger> _tickTriggers = [];
+    private readonly object _triggerGate = new();
+    private QuestStarterSphereIndex _questStarters = new();
+    private readonly List<Character> _characters = [];
+    private readonly List<SphereQuestStarter> _entered = [];
+    private Dictionary<uint, (uint World, Vector3 Position)> _previousPositions = [];
+    private Dictionary<uint, (uint World, Vector3 Position)> _currentPositions = [];
 
     public SphereQuestManager()
     {
         _sphereQuestTriggers = new List<SphereQuestTrigger>();
-        _addQueue = new List<SphereQuestTrigger>();
-        _removeQueue = new List<SphereQuestTrigger>();
-        _questStartingSpheres = new List<SphereQuestStarter>();
-        _questSpheresBasic = new List<SphereQuestStarter>();
-        _questStartingLastPositionChecks = new Dictionary<uint, Vector3>();
     }
 
     public void Initialize()
@@ -55,7 +48,7 @@ public class SphereQuestManager : Singleton<SphereQuestManager>, ISphereQuestMan
         _sphereQuests = LoadQuestSpheres();
 
         // Link quest starters to spheres
-        _questStartingSpheres.Clear();
+        _questStarters = new();
         foreach (var (componentId, sphereQuestList) in _sphereQuests)
         {
             // Get the relevant QuestComponentTemplate
@@ -73,13 +66,12 @@ public class SphereQuestManager : Singleton<SphereQuestManager>, ISphereQuestMan
                 newSphere.Sphere = sphereQuest;
                 newSphere.QuestTemplateId = questComponent.ParentQuestTemplate.Id;
                 newSphere.SphereId = sphereIdToAdd;
-                _questSpheresBasic.Add(newSphere);            
-                
                 foreach (var actTemplate in questComponent.ActTemplates)
                 {
                     if (actTemplate is QuestActConAcceptSphere _)
                     {
-                        _questStartingSpheres.Add(newSphere);
+                        _questStarters.Add(newSphere);
+                        break;
                     }
                 }
             }
@@ -88,9 +80,12 @@ public class SphereQuestManager : Singleton<SphereQuestManager>, ISphereQuestMan
 
     public void AddSphereQuestTrigger(SphereQuestTrigger trigger)
     {
-        lock (_addLock)
+        lock (_triggerGate)
         {
-            _addQueue.Add(trigger);
+            foreach (var active in _sphereQuestTriggers)
+                if (active.Owner == trigger.Owner && active.Quest == trigger.Quest && active.Sphere == trigger.Sphere && active.NpcTemplate == trigger.NpcTemplate)
+                    return;
+            _sphereQuestTriggers.Add(trigger);
         }
     }
 
@@ -119,10 +114,8 @@ public class SphereQuestManager : Singleton<SphereQuestManager>, ISphereQuestMan
 
     public void RemoveSphereQuestTrigger(SphereQuestTrigger trigger)
     {
-        lock (_remLock)
-        {
-            _removeQueue.Add(trigger);
-        }
+        lock (_triggerGate)
+            _sphereQuestTriggers.Remove(trigger);
     }
 
     /// <summary>
@@ -132,107 +125,56 @@ public class SphereQuestManager : Singleton<SphereQuestManager>, ISphereQuestMan
     /// <param name="questId">Quest to remove, use zero for all triggers of this player</param>
     public void RemoveSphereQuestTriggers(uint ownerId, uint questId)
     {
-        foreach (var questTrigger in _sphereQuestTriggers)
-        {
-            if ((questTrigger.Owner.Id == ownerId) && ((questId == 0) || (questTrigger.Quest.TemplateId == questId)))
-                RemoveSphereQuestTrigger(questTrigger);
-        }
+        lock (_triggerGate)
+            _sphereQuestTriggers.RemoveAll(trigger => trigger.Owner.Id == ownerId && (questId == 0 || trigger.Quest.TemplateId == questId));
     }
 
     private void Tick(TimeSpan delta)
     {
         try
         {
-            // Add new player specific triggers
-            lock (_addLock)
+            lock (_triggerGate)
             {
-                if (_addQueue?.Count > 0)
-                {
-                    foreach (var addQuestSphereTrigger in _addQueue)
-                    {
-                        foreach (var sphereQuestTrigger in _sphereQuestTriggers)
-                        {
-                            if ((addQuestSphereTrigger.Owner.Id == sphereQuestTrigger.Owner.Id) &&
-                                (addQuestSphereTrigger.Quest.TemplateId == sphereQuestTrigger.Quest.TemplateId))
-                                break;
-                        }
-
-                        _sphereQuestTriggers.Add(addQuestSphereTrigger);
-                    }
-                }
-                // Erase the list again for next tick
-                _addQueue = new List<SphereQuestTrigger>();
+                _tickTriggers.Clear();
+                _tickTriggers.AddRange(_sphereQuestTriggers);
             }
-
-            // Handle player specific Triggers
-            foreach (var trigger in _sphereQuestTriggers)
-            {
-                if (trigger?.Owner?.Region?.HasPlayerActivity() ?? false)
+            foreach (var trigger in _tickTriggers)
+                if (trigger.Owner?.Region?.HasPlayerActivity() == true)
                     trigger.Tick(delta);
-            }
-
-            // Remove player specific triggers
-            lock (_remLock)
-            {
-                foreach (var triggerToRemove in _removeQueue)
-                {
-                    _sphereQuestTriggers.Remove(triggerToRemove);
-                }
-
-                _removeQueue = new List<SphereQuestTrigger>();
-            }
-            
-            // Handle Global triggers for quest starters
-            foreach (var questStartingSphere in _questStartingSpheres)
-            {
-                if (questStartingSphere.Region == null)
-                    questStartingSphere.Region = WorldManager.Instance.GetRegion(questStartingSphere.Sphere.ZoneId, questStartingSphere.Sphere.Xyz.X, questStartingSphere.Sphere.Xyz.Y);
-
-                if (!questStartingSphere.Region?.HasPlayerActivity() ?? true)
-                    continue;
-
-                var playersInNearbyRegion = new Dictionary<uint ,Character>();
-                foreach (var region in questStartingSphere.Region.GetNeighbors())
-                {
-                    var playersInRegion = new List<Character>();
-                    region.GetList(playersInRegion, 0);
-                    foreach (var character in playersInRegion)
-                        playersInNearbyRegion.TryAdd(character.Id, character);
-                }
-
-                foreach (var (characterId, character) in playersInNearbyRegion)
-                {
-                    var lastCheckLocation = _questStartingLastPositionChecks.GetValueOrDefault(characterId);
-                    var isNew = lastCheckLocation == Vector3.Zero;
-                    var oldInside = questStartingSphere.Sphere.Contains(lastCheckLocation);
-                    var newInside = questStartingSphere.Sphere.Contains(character?.Transform?.World?.Position ?? Vector3.Zero);
-                    
-                    if (!oldInside && newInside)
-                    {
-                        if (questStartingSphere.Sphere.DbSphere == null ||
-                            UnitRequirementsGameData.Instance.CanTriggerSphere(questStartingSphere.Sphere.DbSphere, character))
-                            QuestManager.Instance.DoOnEnterQuestStarterSphere(character, questStartingSphere, lastCheckLocation);
-                    }
-                    //else if (oldInside && !newInside)
-                    //{
-                    //    QuestManager.Instance.DoOnExitQuestStarterSphere(character, questStartingSphere, lastCheckLocation);
-                    //}
-                    var newPos = character?.Transform?.World?.Position ?? Vector3.Zero;
-                    if (isNew)
-                    {
-                        _questStartingLastPositionChecks.TryAdd(characterId, newPos);
-                    }
-                    else
-                    {
-                        _questStartingLastPositionChecks[characterId] = newPos;
-                    }
-                }
-            }
+            _tickTriggers.Clear();
+            TickQuestStarters();
         }
         catch (Exception e)
         {
             Logger.Error(e, "Error in SphereQuestTrigger tick !");
         }
+    }
+
+    private void TickQuestStarters()
+    {
+        WorldManager.Instance.CopyCharactersTo(_characters);
+        _currentPositions.Clear();
+        foreach (var character in _characters)
+        {
+            var transform = character.Transform;
+            if (character.Region == null || transform?.World == null)
+                continue;
+            var instance = WorldManager.Instance.GetWorld(transform.WorldId);
+            if (instance == null)
+                continue;
+            var current = transform.World.Position;
+            Vector3? previous = _previousPositions.TryGetValue(character.ObjId, out var last) && last.World == instance.Id
+                ? last.Position : null;
+            _currentPositions[character.ObjId] = (instance.Id, current);
+            if (previous == current)
+                continue;
+            _questStarters.CollectEntered(instance.Name, previous, current, _entered);
+            foreach (var starter in _entered)
+                if (starter.Sphere.DbSphere == null || UnitRequirementsGameData.Instance.CanTriggerSphere(starter.Sphere.DbSphere, character))
+                    QuestManager.Instance.DoOnEnterQuestStarterSphere(character, starter, previous.GetValueOrDefault());
+        }
+        (_previousPositions, _currentPositions) = (_currentPositions, _previousPositions);
+        _characters.Clear();
     }
 
     public List<SphereQuest> GetQuestSpheres(uint componentId)
@@ -242,7 +184,8 @@ public class SphereQuestManager : Singleton<SphereQuestManager>, ISphereQuestMan
 
     public List<SphereQuestTrigger> GetSphereQuestTriggers()
     {
-        return _sphereQuestTriggers;
+        lock (_triggerGate)
+            return [.. _sphereQuestTriggers];
     }
 
     /// <summary>

@@ -80,7 +80,10 @@ public class AiGameData : Singleton<AiGameData>, IGameDataLoader
                         var aiParams = AiParams.CreateByType(fileType, data);
 #pragma warning disable CA1508 // Avoid dead conditional code
                         if (aiParams != null)
+                        {
+                            aiParams.ReadRoamingDistances(data);
                             _aiParams.TryAdd(id, aiParams);
+                        }
 #pragma warning restore CA1508 // Avoid dead conditional code
                     }
                     catch (Exception e)

@@ -378,11 +378,7 @@ public class SlaveManager : Singleton<SlaveManager>
     /// <returns></returns>
     public List<uint> GetSlaveMountSkillList(uint slaveTemplateId)
     {
-        foreach (var skills in _slaveMountSkills)
-            if (skills.Key == slaveTemplateId)
-                return skills.Value;
-
-        return null;
+        return _slaveMountSkills.GetValueOrDefault(slaveTemplateId);
     }
 
     /// <summary>
@@ -695,7 +691,7 @@ public class SlaveManager : Singleton<SlaveManager>
                     return null;
                 }
 
-                var worldWaterLevel = world.Water.GetWaterSurface(spawnPos.World.Position, out _);
+                var worldWaterLevel = world.GetWaterSurface(spawnPos.World.Position, out _);
                 spawnPos.Local.SetHeight(worldWaterLevel);
 
                 // temporary grab ship information so that we can use it to find a suitable spot in front to summon it
@@ -712,7 +708,7 @@ public class SlaveManager : Singleton<SlaveManager>
                     var floorHeight = WorldManager.Instance.GetHeight(depthCheckPos);
                     if (floorHeight > 0f)
                     {
-                        var surfaceHeight = world.Water.GetWaterSurface(depthCheckPos.World.Position, out _);
+                        var surfaceHeight = world.GetWaterSurface(depthCheckPos.World.Position, out _);
                         var delta = surfaceHeight - floorHeight;
                         if (delta > minDepth)
                         {
@@ -902,6 +898,21 @@ public class SlaveManager : Singleton<SlaveManager>
             }
         }
 
+        // Fit children to the final hull transform so subsequent movement also moves its equipment.
+        summonedSlave.Transform = spawnPos.CloneDetached(summonedSlave);
+        if (summonedSlave.Template.IsABoat() && summonedSlave.Template.PortalTime > 0f)
+        {
+            var spawnWorld = WorldManager.Instance.GetWorld(summonedSlave.Transform.WorldId);
+            var waterAtFinal = spawnWorld?.GetWaterSurface(summonedSlave.Transform.World.Position, out _) ?? 0f;
+            if (waterAtFinal > 0f)
+            {
+                var model = ModelManager.Instance.GetShipModel(summonedSlave.ModelId);
+                var targetZ = waterAtFinal - AAEmu.Game.Physics.Hulls.HullModel.For(model).Draft;
+                if (summonedSlave.Transform.Local.Position.Z < targetZ)
+                    summonedSlave.Transform.Local.SetHeight(targetZ);
+            }
+        }
+
         // Create all the trinkets that have been downloaded from inventory.
         foreach (var doodadBinding in doodadBindings)
         {
@@ -922,24 +933,6 @@ public class SlaveManager : Singleton<SlaveManager>
         if (summonedSlave.Hp <= 0)
             summonedSlave.Hp = summonedSlave.MaxHp;
 
-        // Move it to target location, and call spawn packet
-        summonedSlave.Transform = spawnPos.CloneDetached(summonedSlave);
-        if (summonedSlave.Template.IsABoat() && summonedSlave.Template.PortalTime > 0f)
-        {
-            var spawnWorld = WorldManager.Instance.GetWorld(summonedSlave.Transform.WorldId);
-            var waterAtFinal = spawnWorld?.Water?.GetWaterSurface(summonedSlave.Transform.World.Position, out _) ?? 0f;
-            if (waterAtFinal > 0f)
-            {
-                var mul = global::AAEmu.Game.Physics.Forces.Buoyancy.ShipWaterDensityMul;
-                if (mul > 0f)
-                {
-                    var targetSubmerged = 1f / (global::AAEmu.Game.Physics.Forces.Buoyancy.BaseWaterDensity * mul);
-                    var targetZ = waterAtFinal - targetSubmerged;
-                    if (summonedSlave.Transform.Local.Position.Z < targetZ)
-                        summonedSlave.Transform.Local.SetHeight(targetZ);
-                }
-            }
-        }
         summonedSlave.Spawn();
         #endregion
 
@@ -968,7 +961,7 @@ public class SlaveManager : Singleton<SlaveManager>
         // If it's a boat, add it to boat physics
         if (summonedSlave.Template.IsABoat())
         {
-            var world = WorldManager.Instance.GetWorld(owner.Transform.WorldId);
+            var world = WorldManager.Instance.GetWorld(summonedSlave.Transform.WorldId);
             world.Physics.AddShip(summonedSlave);
         }
 
@@ -1043,6 +1036,7 @@ public class SlaveManager : Singleton<SlaveManager>
         {
             SpawnTime = DateTime.UtcNow,
             AttachPointId = (sbyte)slaveBinding.AttachPointId,
+            FittedCollisionMass = summonedSlave.Template.IsABoat() ? ModelManager.Instance.GetVehicleModels(childSlaveTemplate.ModelId)?.WheeledVehicleMass ?? 0f : 0f,
             OwnerObjId = summonedSlave.ObjId,
             OwnerType = BaseUnitType.Slave
         };
@@ -1282,6 +1276,8 @@ public class SlaveManager : Singleton<SlaveManager>
     /// <summary>
     /// Load slave data
     /// </summary>
+    internal float ShipMassReductionPerSecond { get; private set; } = 1f;
+
     public void Load()
     {
         _nameRegex = new Regex(AppConfiguration.Instance.CharacterNameRegex, RegexOptions.Compiled);
@@ -1297,6 +1293,28 @@ public class SlaveManager : Singleton<SlaveManager>
         using (var connection2 = SQLite.CreateConnection("Data", "compact.server.table.sqlite3"))
         using (var connection = SQLite.CreateConnection())
         {
+            var collisionDamage = new Dictionary<uint, SlaveCollisionDamageDesc>();
+            using (var command = connection.CreateCommand())
+            {
+                command.CommandText = "SELECT id, front_gain, side_gain, rear_gain, bottom_gain FROM slave_collision_damages";
+                using var reader = new SQLiteWrapperReader(command.ExecuteReader());
+                while (reader.Read())
+                    collisionDamage.Add(reader.GetUInt32("id"), new SlaveCollisionDamageDesc
+                    {
+                        FrontGain = reader.GetFloat("front_gain", 1f),
+                        SideGain = reader.GetFloat("side_gain", 1f),
+                        RearGain = reader.GetFloat("rear_gain", 1f),
+                        BottomGain = reader.GetFloat("bottom_gain", 1f)
+                    });
+            }
+            using (var command = connection.CreateCommand())
+            {
+                command.CommandText = "SELECT value FROM constants WHERE id = 24";
+                var value = command.ExecuteScalar();
+                if (value is long or double)
+                    ShipMassReductionPerSecond = Convert.ToSingle(value);
+            }
+
             using (var command = connection.CreateCommand())
             {
                 command.CommandText = "SELECT * FROM slaves";
@@ -1313,6 +1331,10 @@ public class SlaveManager : Singleton<SlaveManager>
                             Mountable = reader.GetBoolean("mountable"),
                             SpawnXOffset = reader.GetFloat("spawn_x_offset"),
                             SpawnYOffset = reader.GetFloat("spawn_y_offset"),
+                            ObbSize = new Vector3(reader.GetFloat("obb_size_x", 0f), reader.GetFloat("obb_size_y", 0f), reader.GetFloat("obb_size_z", 0f)),
+                            Capacity = reader.GetInt32("capacity", 0),
+                            AddedShipMassPerUnit = reader.GetFloat("added_ship_mass_per_unit", 0f),
+                            CollisionDamage = collisionDamage.GetValueOrDefault(reader.GetUInt32("slave_collision_damage_id", 0)),
                             FactionId = (FactionsEnum)reader.GetUInt32("faction_id", 0),
                             Level = reader.GetUInt32("level"),
                             Cost = reader.GetInt32("cost"),

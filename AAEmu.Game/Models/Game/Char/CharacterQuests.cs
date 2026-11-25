@@ -218,6 +218,8 @@ public class CharacterQuests
     public bool AddQuestFromNpc(uint questId, uint npcObjId)
     {
         var npc = WorldManager.Instance.GetNpc(npcObjId);
+        if (npc == null || npc.Transform.WorldId != Owner.Transform.WorldId)
+            return false;
         Owner.CurrentTarget = npc;
         return AddQuest(questId, false, QuestAcceptorType.Npc, npc.TemplateId);
     }
@@ -231,6 +233,23 @@ public class CharacterQuests
     public bool AddQuestFromDoodad(uint questId, uint doodadObjId)
     {
         var doodad = WorldManager.Instance.GetDoodad(doodadObjId);
+        if (doodad == null || doodad.Transform.WorldId != Owner.Transform.WorldId)
+            return false;
+        var template = QuestManager.Instance.GetTemplate(questId);
+        if (template == null)
+            return false;
+        var typedStarter = false;
+        foreach (var component in template.GetComponents(QuestComponentKind.Start))
+        foreach (var act in component.ActTemplates)
+        {
+            if (act is not QuestActConAcceptDoodad accept)
+                continue;
+            typedStarter = true;
+            if (accept.DoodadId == doodad.TemplateId)
+                return AddQuest(questId, false, QuestAcceptorType.Doodad, doodad.TemplateId);
+        }
+        if (typedStarter)
+            return false;
         return AddQuest(questId, false, QuestAcceptorType.Doodad, doodad.TemplateId);
     }
 

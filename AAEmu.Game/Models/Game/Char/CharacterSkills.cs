@@ -1,9 +1,11 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
-using System.Linq;
+using System.Collections.Concurrent;
 
 using AAEmu.Game.Core.Managers;
 using AAEmu.Game.Core.Packets.G2C;
+using AAEmu.Game.Models.Game.Formulas;
+using AAEmu.Game.Models.Game.Items;
 using AAEmu.Game.Models.Game.Items.Actions;
 using AAEmu.Game.Models.Game.Skills;
 using AAEmu.Game.Models.Game.Skills.Templates;
@@ -28,10 +30,11 @@ public class CharacterSkills(Character owner)
         Buff = 2
     }
 
+    private readonly object _bookLock = new();
     private readonly List<uint> _removed = new();
-    private readonly Dictionary<uint, TemporarySkillReplacement> _temporaryReplacementsByNewSkill = new();
-    public Dictionary<uint, Skill> Skills { get; } = new();
-    public Dictionary<uint, PassiveBuff> PassiveBuffs { get; } = new();
+    private readonly ConcurrentDictionary<uint, TemporarySkillReplacement> _temporaryReplacementsByNewSkill = new();
+    public ConcurrentDictionary<uint, Skill> Skills { get; } = new();
+    public ConcurrentDictionary<uint, PassiveBuff> PassiveBuffs { get; } = new();
     private Character Owner { get; } = owner;
 
     /// <summary>
@@ -41,6 +44,9 @@ public class CharacterSkills(Character owner)
     public void AddSkill(uint skillId)
     {
         var template = SkillManager.Instance.GetSkillTemplate(skillId);
+
+        if (template == null || SkillManager.Instance.GetHeirSkillDetail(skillId) != null)
+            return;
 
         // 1. Skill must belong to one of the active ability trees (if any)
         if (template.AbilityId > 0 &&
@@ -110,7 +116,7 @@ public class CharacterSkills(Character owner)
             Template = template,
             Level = (template.LevelStep > 0 ? (byte)(((Owner.GetAbLevel(template.AbilityId) - (template.AbilityLevel)) / template.LevelStep) + 1) : (byte)1)
         };
-        Skills.Add(skill.Id, skill);
+        Skills.TryAdd(skill.Id, skill);
 
         if (packet)
             Owner.SendPacket(new SCSkillLearnedPacket(skill));
@@ -140,7 +146,7 @@ public class CharacterSkills(Character owner)
 
         // 4. Add and apply
         var buff = new PassiveBuff { Id = buffId, Template = template };
-        PassiveBuffs.Add(buff.Id, buff);
+        if (!PassiveBuffs.TryAdd(buff.Id, buff)) return;
         Owner.BroadcastPacket(new SCBuffLearnedPacket(Owner.ObjId, buff.Id), true);
         buff.Apply(Owner);
     }
@@ -151,6 +157,11 @@ public class CharacterSkills(Character owner)
     /// <param name="abilityId"></param>
     public void Reset(AbilityType abilityId)
     {
+        lock (_bookLock) ResetLocked(abilityId);
+    }
+
+    private void ResetLocked(AbilityType abilityId)
+    {
         if (abilityId == AbilityType.None)
             return;
 
@@ -159,7 +170,7 @@ public class CharacterSkills(Character owner)
         {
             if (skill.Template.AbilityId != abilityId)
                 continue;
-            Skills.Remove(skill.Id);
+            Skills.TryRemove(skill.Id, out _);
             _removed.Add(skill.Id);
         }
 
@@ -168,7 +179,7 @@ public class CharacterSkills(Character owner)
             if (buff.Template.AbilityId != abilityId)
                 continue;
             buff.Remove(Owner);
-            PassiveBuffs.Remove(buff.Id);
+            PassiveBuffs.TryRemove(buff.Id, out _);
             _removed.Add(buff.Id);
         }
 
@@ -205,9 +216,13 @@ public class CharacterSkills(Character owner)
         if (skillTemplate == null)
             return false;
 
-        return Skills.Values.Any(skill =>
-            skill.Template.AbilityId == skillTemplate.AbilityId &&
-            skill.Template.AbilityLevel == skillTemplate.AbilityLevel);
+        foreach (var entry in Skills)
+        {
+            var known = entry.Value.Template;
+            if (known.AbilityId == skillTemplate.AbilityId && known.AbilityLevel == skillTemplate.AbilityLevel)
+                return true;
+        }
+        return false;
     }
 
     public void RegisterTemporarySkillReplacement(uint originalSkillId, uint replacementSkillId, uint buffId, byte slot)
@@ -241,7 +256,7 @@ public class CharacterSkills(Character owner)
 
         if (!Owner.Buffs.CheckBuff(replacement.BuffId))
         {
-            _temporaryReplacementsByNewSkill.Remove(replacementSkillId);
+            _temporaryReplacementsByNewSkill.TryRemove(new KeyValuePair<uint, TemporarySkillReplacement>(replacementSkillId, replacement));
             return false;
         }
 
@@ -258,10 +273,10 @@ public class CharacterSkills(Character owner)
         if (_temporaryReplacementsByNewSkill.Count == 0)
             return;
 
-        foreach (var replacement in _temporaryReplacementsByNewSkill.Values.ToList())
+        foreach (var pair in _temporaryReplacementsByNewSkill)
         {
-            if (!Owner.Buffs.CheckBuff(replacement.BuffId))
-                _temporaryReplacementsByNewSkill.Remove(replacement.ReplacementSkillId);
+            if (!Owner.Buffs.CheckBuff(pair.Value.BuffId))
+                _temporaryReplacementsByNewSkill.TryRemove(pair);
         }
     }
 
@@ -271,10 +286,6 @@ public class CharacterSkills(Character owner)
 
         foreach (var skill in Skills.Values)
         {
-            // Пропускаем обычные (не heir) умения
-            if (skill.Id < 36400)
-                continue;
-
             // Получаем детали heir-навыка
             var heirSkillDetail = SkillManager.Instance.GetHeirSkillDetail(skill.Id);
             if (heirSkillDetail == null)
@@ -298,24 +309,47 @@ public class CharacterSkills(Character owner)
 
     public void AddHeroSkill(uint HeirSkillId, uint skillId, bool isChange = false, bool packet = false)
     {
+        lock (_bookLock) AddHeroSkillLocked(HeirSkillId, skillId, isChange, packet);
+    }
+
+    private void AddHeroSkillLocked(uint HeirSkillId, uint skillId, bool isChange, bool packet)
+    {
+        var manager = SkillManager.Instance;
+        var detail = manager.GetHeirSkillDetail(skillId);
+        var family = manager.GetHeirSkillTemplate(HeirSkillId);
+        var template = manager.GetSkillTemplate(skillId);
+        if (detail == null || family == null || template == null || !IsAbilityActive(template.AbilityId) ||
+            !CanSelectSuccessor(family, detail, ExperienceManager.Instance.GetStepForHeirLevel(Owner.HeirLevel)))
+            return;
+
+        uint current = 0;
+        foreach (var known in Skills.Keys)
+        {
+            if (manager.GetHeirSkillDetail(known)?.HeirSkillId != family.Id) continue;
+            current = known;
+            break;
+        }
+        if (current == skillId || isChange != (current != 0)) return;
+        if (!Skills.ContainsKey(family.SkillId)) return;
+        if (isChange && !ResetHeirSelectionsLocked(HeirResetKind.Successor, (byte)template.AbilityId, current))
+            return;
+        Skills[skillId] = new Skill(template, Owner);
+        if (packet) Owner.SendPacket(new SCActivatedHeirSkillPacket(HeirSkillId, skillId, isChange));
+    }
+
+    internal static bool CanSelectSuccessor(HeirSkillTemplate family, HeirSkillDetailTemplate detail, int step) =>
+        family.Id == detail.HeirSkillId && family.Step <= step;
+
+    public void AddHeroSkill(uint skillId)
+    {
         // Check if what we want to learn is part of an active skill tree (or not part of one)
         var template = SkillManager.Instance.GetSkillTemplate(skillId);
+        if (template == null || SkillManager.Instance.GetHeirSkillDetail(skillId) == null) return;
         if (template.AbilityId > 0 &&
             template.AbilityId != Owner.Ability1 &&
             template.AbilityId != Owner.Ability2 &&
             template.AbilityId != Owner.Ability3)
             return;
-
-        if (packet)
-        {
-            if (isChange)
-            {
-                Owner.Skills.HeroReset(HeirSkillId, (byte)template.AbilityId, skillId, true);
-                Owner.SendPacket(new SCActivatedHeirSkillPacket(HeirSkillId, skillId, true));
-            }
-            else
-                Owner.SendPacket(new SCActivatedHeirSkillPacket(HeirSkillId, skillId, false));
-        }
 
         var skill = new Skill
         {
@@ -326,97 +360,55 @@ public class CharacterSkills(Character owner)
         Skills.TryAdd(skill.Id, skill);
     }
 
-    public void AddHeroSkill(uint skillId)
+    private enum HeirResetKind : uint
     {
-        // Check if what we want to learn is part of an active skill tree (or not part of one)
-        var template = SkillManager.Instance.GetSkillTemplate(skillId);
-        if (template.AbilityId > 0 &&
-            template.AbilityId != Owner.Ability1 &&
-            template.AbilityId != Owner.Ability2 &&
-            template.AbilityId != Owner.Ability3)
-            return;
-
-        var skill = new Skill
-        {
-            Id = template.Id,
-            Template = template,
-            Level = (template.LevelStep > 0 ? (byte)(((Owner.GetAbLevel(template.AbilityId) - (template.AbilityLevel)) / template.LevelStep) + 1) : (byte)1)
-        };
-        Skills.Add(skill.Id, skill);
+        All = 1,
+        Ability = 2,
+        Successor = 3
     }
 
-    public void HeroReset(uint resetKind, byte abilityId, uint skillId, bool isChange = false)
+    public void HeroReset(uint resetKind, byte abilityId, uint skillId)
     {
-        if (Owner.Money < 6500)
+        lock (_bookLock)
+            ResetHeirSelectionsLocked((HeirResetKind)resetKind, abilityId, skillId);
+    }
+
+    private bool ResetHeirSelectionsLocked(HeirResetKind kind, byte abilityId, uint skillId)
+    {
+        if (Owner.IsInBattle || Owner.SkillTask != null || Owner.ActiveSkillController != null ||
+            kind is not (HeirResetKind.All or HeirResetKind.Ability or HeirResetKind.Successor))
+            return false;
+
+        List<uint> removals = [];
+        foreach (var (id, skill) in Skills)
         {
-            Owner.SendErrorMessage(ErrorMessageType.NotEnoughMoney);
-            return;
+            if (SkillManager.Instance.GetHeirSkillDetail(id) == null) continue;
+            if (kind == HeirResetKind.Ability && (byte)skill.Template.AbilityId != abilityId) continue;
+            if (kind == HeirResetKind.Successor && id != skillId) continue;
+            removals.Add(id);
         }
+        if (removals.Count == 0) return false;
 
-        var tasks = new List<ItemTask>();
-
-        if (isChange)
+        var formula = FormulaManager.Instance.GetFormula((uint)FormulaKind.ResetHeirSkillCost);
+        if (formula == null) return false;
+        // Client 5.0.7.0 supplies global constant 208 and the number of learned selections to formula 52.
+        var cost = Math.Floor(0.5d + formula.Evaluate(new Dictionary<string, double>
         {
-            var removeSkillId = 0u;
+            ["heir_level"] = Owner.HeirLevel,
+            ["reset_heir_skill_cost"] = 100,
+            ["reset_heir_skill_count"] = removals.Count
+        }));
+        if (!(cost is > 0 and <= int.MaxValue) ||
+            !Owner.ChangeMoney(SlotType.Bag, SlotType.Invalid, (int)cost, ItemTaskType.HeirSkillReset))
+            return false;
 
-            // Получаем информацию о новом скилле
-            var newSkillDetail = SkillManager.Instance.GetHeirSkillDetail(skillId);
-            if (newSkillDetail == null)
-            {
-                //Owner.SendErrorMessage(ErrorMessageType.InvalidSkill);
-                return;
-            }
-
-            var newSkillTemplate = SkillManager.Instance.GetHeirSkillTemplate(newSkillDetail.HeirSkillId);
-            if (newSkillTemplate == null)
-            {
-                //Owner.SendErrorMessage(ErrorMessageType.InvalidSkill);
-                return;
-            }
-
-            // Ищем скиллы для замены среди изученных скиллов того же abilityId
-            foreach (var skill in new List<Skill>(Skills.Values))
-            {
-                if (skill.Template.AbilityId != (AbilityType)abilityId)
-                    continue;
-
-                if (skill.Id <= 36400) // с 36401 начинаются героические скиллы
-                    continue;
-
-                // Получаем информацию о текущем изученном скилле
-                var currentSkillDetail = SkillManager.Instance.GetHeirSkillDetail(skill.Id);
-                if (currentSkillDetail == null)
-                    continue;
-
-                var currentSkillsTemplate = SkillManager.Instance.GetHeirSkillsDetail(currentSkillDetail.HeirSkillId);
-                foreach (var detailTemplate in currentSkillsTemplate)
-                {
-                    if (detailTemplate == null)
-                        continue;
-                    // Проверяем, являются ли скиллы взаимозаменяемыми (одинаковый Pos)
-                    if (detailTemplate.HeirSkillId == newSkillDetail.HeirSkillId)
-                    {
-                        removeSkillId = skill.Id;
-                        Skills.Remove(skill.Id);
-                        _removed.Add(skill.Id);
-                        break;
-                    }
-                }
-            }
-
-            Owner.SendPacket(new SCResetHeirSkillPacket(resetKind, removeSkillId, abilityId));
-        }
-        else
+        foreach (var id in removals)
         {
-            // Удаляем skillId
-            Skills.Remove(skillId);
-            _removed.Add(skillId);
-            Owner.SendPacket(new SCResetHeirSkillPacket(resetKind, skillId, abilityId));
+            Skills.TryRemove(id, out _);
+            _removed.Add(id);
         }
-
-        //Owner.ChangeMoney(SlotType.Inventory, -6500);
-        tasks.Add(new MoneyChange(-6500));
-        Owner.SendPacket(new SCItemTaskSuccessPacket(ItemTaskType.HeirSkillReset, tasks, []));
+        Owner.SendPacket(new SCResetHeirSkillPacket((uint)kind, skillId, abilityId));
+        return true;
     }
 
     #region database
@@ -440,16 +432,14 @@ public class CharacterSkills(Character owner)
                                 Level = reader.GetByte("level")
                             };
 
-                            if (skill.Id > 36400) // с 36401 начинаются героические скиллы
-                                AddHeroSkill(skill.Id);
-                            else
-                                AddSkill(skill.Id);
+                            skill.Template = SkillManager.Instance.GetSkillTemplate(skill.Id);
+                            if (skill.Template != null) Skills.TryAdd(skill.Id, skill);
 
                             break;
                         case SkillType.Buff:
                             var buffId = reader.GetUInt32("id");
                             var buff = new PassiveBuff { Id = buffId, Template = SkillManager.Instance.GetPassiveBuffTemplate(buffId) };
-                            PassiveBuffs.Add(buff.Id, buff);
+                            PassiveBuffs.TryAdd(buff.Id, buff);
                             buff.Apply(Owner);
                             break;
                     }
@@ -463,6 +453,11 @@ public class CharacterSkills(Character owner)
     }
 
     public void Save(MySqlConnection connection, MySqlTransaction transaction)
+    {
+        lock (_bookLock) SaveLocked(connection, transaction);
+    }
+
+    private void SaveLocked(MySqlConnection connection, MySqlTransaction transaction)
     {
         if (_removed.Count > 0)
         {

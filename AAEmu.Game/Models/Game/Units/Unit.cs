@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
@@ -233,13 +233,25 @@ public class Unit : BaseUnit, IUnit
     public bool ForceAttack { get; set; }
     public bool Invisible { get; set; }
     public uint OwnerId { get; set; }
-    public SkillTask SkillTask { get; set; }
+    private SkillTask _skillTask;
+    public SkillTask SkillTask { get => Volatile.Read(ref _skillTask); set => Volatile.Write(ref _skillTask, value); }
+
+    internal void TryClearSkillTask(Skill skill)
+    {
+        var task = SkillTask;
+        if (task?.Skill == skill)
+            Interlocked.CompareExchange(ref _skillTask, null, task);
+    }
     public SkillTask AutoAttackTask { get; set; }
     public DateTime GlobalCooldown { get; set; }
     public bool IsGlobalCooldowned => GlobalCooldown > DateTime.UtcNow;
     public object GcdLock { get; set; }
     public DateTime SkillLastUsed { get; set; }
-    public PlotState ActivePlotState { get; set; }
+    private PlotState _activePlotState;
+    public PlotState ActivePlotState { get => Volatile.Read(ref _activePlotState); set => Volatile.Write(ref _activePlotState, value); }
+
+    internal void FinishPlot(PlotState state) => Interlocked.CompareExchange(ref _activePlotState, null, state);
+    private readonly object _bonusLock = new();
     public Dictionary<uint, List<Bonus>> Bonuses { get; set; }
     public UnitCooldowns Cooldowns { get; set; }
     public virtual Expedition Expedition { get; set; }
@@ -421,7 +433,7 @@ public class Unit : BaseUnit, IUnit
 
         if (attackerBase is Unit attackerUnit)
         {
-            attackerUnit.Events.OnKill(attackerUnit, new OnKillArgs { Target = attackerUnit });
+            attackerUnit.Events.OnKill(attackerUnit, new OnKillArgs { Target = this });
 
             var world = WorldManager.Instance.GetWorld(Transform.WorldId);
             if (Transform.WorldId > 0)
@@ -431,7 +443,6 @@ public class Unit : BaseUnit, IUnit
                 {
                     world.Events.OnUnitKilled(world, new OnUnitKilledArgs { Killer = attackerUnit, Victim = this });
                     world.Events.OnUnitCombatEnd(world, new OnUnitCombatEndArgs { Npc = this });
-                    Events.OnDeath(this, new OnDeathArgs { Killer = attackerUnit, Victim = this });
                 }
             }
         }
@@ -720,68 +731,61 @@ public class Unit : BaseUnit, IUnit
 
     public override void AddBonus(uint bonusIndex, Bonus bonus)
     {
-        var bonuses = Bonuses.TryGetValue(bonusIndex, out var bonuse) ? bonuse : new List<Bonus>();
-        bonuses.Add(bonus);
-        Bonuses[bonusIndex] = bonuses;
+        lock (_bonusLock)
+        {
+            if (!Bonuses.TryGetValue(bonusIndex, out var entries))
+                Bonuses.Add(bonusIndex, entries = []);
+            entries.Add(bonus);
+        }
+    }
+
+    internal void ClearBonusGroup(uint bonusIndex)
+    {
+        lock (_bonusLock)
+            Bonuses[bonusIndex] = [];
     }
 
     public override void RemoveBonus(uint bonusIndex, UnitAttribute attribute)
     {
-        if (!Bonuses.ContainsKey(bonusIndex))
+        lock (_bonusLock)
         {
-            return;
-        }
-        var bonuses = Bonuses[bonusIndex];
-        foreach (var bonus in new List<Bonus>(bonuses))
-        {
-            if (bonus.Template != null && bonus.Template.Attribute == attribute)
-            {
-                bonuses.Remove(bonus);
-            }
+            if (!Bonuses.TryGetValue(bonusIndex, out var entries))
+                return;
+            for (var i = entries.Count - 1; i >= 0; i--)
+                if (entries[i].Template?.Attribute == attribute)
+                    entries.RemoveAt(i);
         }
     }
 
     public List<Bonus> GetBonuses(UnitAttribute attribute)
     {
         var result = new List<Bonus>();
-        if (Bonuses == null)
+        lock (_bonusLock)
         {
-            return result;
-        }
-        foreach (var bonuses in new List<List<Bonus>>(Bonuses.Values))
-        {
-            foreach (var bonus in new List<Bonus>(bonuses))
-            {
-                if (bonus.Template != null && bonus.Template.Attribute == attribute)
-                {
-                    result.Add(bonus);
-                }
-            }
+            if (Bonuses != null)
+                foreach (var entries in Bonuses.Values)
+                    foreach (var bonus in entries)
+                        if (bonus.Template?.Attribute == attribute)
+                            result.Add(bonus);
         }
         return result;
     }
 
     public double CalculateWithBonuses(double value, UnitAttribute attr)
     {
-        // Calculate flat values first, then percent values after that
-        var bonuses = GetBonuses(attr);
-
-        // Flat values
-        foreach (var bonus in bonuses)
+        lock (_bonusLock)
         {
-            if (bonus.Template.ModifierType != UnitModifierType.Value)
-                continue;
-            value += bonus.Value;
+            if (Bonuses == null) return value;
+            // Flat values precede all percentage modifiers. Preserve their original application order.
+            foreach (var entries in Bonuses.Values)
+                foreach (var bonus in entries)
+                    if (bonus.Template is { ModifierType: UnitModifierType.Value } template && template.Attribute == attr)
+                        value += bonus.Value;
+            foreach (var entries in Bonuses.Values)
+                foreach (var bonus in entries)
+                    if (bonus.Template is { ModifierType: UnitModifierType.Percent } template && template.Attribute == attr)
+                        value += value * bonus.Value / 100f;
         }
-
-        // Percent Values
-        foreach (var bonus in bonuses)
-        {
-            if (bonus.Template.ModifierType != UnitModifierType.Percent)
-                continue;
-            value += value * bonus.Value / 100f;
-        }
-
         return value;
     }
 
@@ -844,17 +848,9 @@ public class Unit : BaseUnit, IUnit
     public override void InterruptSkills()
     {
         ActivePlotState?.RequestCancellation();
-        if (SkillTask == null)
-            return;
-        switch (SkillTask)
-        {
-            case EndChannelingTask ect:
-                ect.Skill.Stop(this, ect._channelDoodad);
-                break;
-            default:
-                SkillTask.Skill.Stop(this);
-                break;
-        }
+        var task = SkillTask;
+        if (task?.Skill != null && task.Cancel())
+            task.Skill.Stop(this, (task as EndChannelingTask)?._channelDoodad);
     }
 
     public bool IsDead
@@ -890,6 +886,7 @@ public class Unit : BaseUnit, IUnit
     /// <returns>The damage that was dealt</returns>
     public virtual int DoFallDamage(ushort fallVel)
     {
+        Events.OnLanding(this, new OnLandingArgs());
         var fallDmg = Math.Min(MaxHp, (int)(MaxHp * ((fallVel - 8600) / 15000f)));
         var multiplier = CalculateWithBonuses(0d, UnitAttribute.FallDamageMul) / 100d;
         var minHpLeft = MaxHp / 20; //5% of hp 
@@ -1053,7 +1050,7 @@ public class Unit : BaseUnit, IUnit
     public void UpdateGearBonuses(Item itemAdded, Item itemRemoved)
     {
         // We use index 1 for gear bonuses. Will make this a constant later, or do it properly. Right now the expected behavior is to have key == buff id, which doesn't work when you have items.
-        Bonuses[1] = new List<Bonus>();
+        ClearBonusGroup(1);
 
         foreach (var item in Equipment.Items)
         {
@@ -1118,10 +1115,13 @@ public class Unit : BaseUnit, IUnit
 
     private void ApplyEquipItemSetBonuses()
     {
+        var equippedProcs = new HashSet<uint>();
         var setNumPieces = new Dictionary<uint, int>();
         var itemLevels = new Dictionary<uint, uint>();
         foreach (var item in Equipment.Items)
         {
+            if (item.Template is WeaponTemplate { HoldableTemplate.ItemProcId: > 0 } weapon)
+                equippedProcs.Add((uint)weapon.HoldableTemplate.ItemProcId);
             if (item.Template is EquipItemTemplate template)
             {
                 var equipItemSetId = template.EquipItemSetId;
@@ -1150,6 +1150,7 @@ public class Unit : BaseUnit, IUnit
             {
                 if (setCount.Value >= bonus.NumPieces)
                 {
+                    if (bonus.ItemProcId != 0) equippedProcs.Add(bonus.ItemProcId);
                     if (bonus.BuffId != 0)
                     {
                         if (Buffs.CheckBuff(bonus.BuffId))
@@ -1167,20 +1168,17 @@ public class Unit : BaseUnit, IUnit
                         Buffs.AddBuff(newEffect);
                         appliedBuffs.Add(bonus.BuffId);
                     }
-                    if (bonus.ItemProcId != 0 && Procs != null)
-                    {
-                        Procs.AddProc(bonus.ItemProcId);
-                    }
+
                 }
                 else //This needs to be revised? Will we ever remove more than 1 item at a time?
                 {
                     if (bonus.BuffId != 0 && Buffs.CheckBuff(bonus.BuffId) && !appliedBuffs.Contains(bonus.BuffId))
                         Buffs.RemoveBuff(bonus.BuffId);
-                    if (bonus.ItemProcId != 0 && Procs != null)
-                        Procs.RemoveProc(bonus.ItemProcId);
+
                 }
             }
         }
+        Procs?.UpdateEquipment(equippedProcs);
     }
 
     private void ApplyArmorGradeBuff(Item itemAdded, Item itemRemoved)
@@ -1443,15 +1441,9 @@ public class Unit : BaseUnit, IUnit
         if (owner.Family == 0)
             return;
 
-        var level = 1;
-        var family = FamilyManager.Instance.GetFamily(owner.Id);
-        if (family == null)
-        {
-            if (owner.Family <= 0)
-                return;
-        }
-        else
-            level = family.Level;
+        var family = FamilyManager.Instance.GetFamily(owner.Family);
+        if (family == null) return;
+        var level = family.Level;
 
         BuffTemplate buffTemplate = null;
 

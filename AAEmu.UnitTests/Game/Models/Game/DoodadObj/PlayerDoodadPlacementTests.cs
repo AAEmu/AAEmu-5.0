@@ -20,6 +20,9 @@ using AAEmu.Game.Models.Game.Housing;
 using AAEmu.Game.Models.Game.Items;
 using AAEmu.Game.Models.Game.Items.Containers;
 using AAEmu.Game.Models.Game.Items.Templates;
+using AAEmu.Game.Models.Game.Skills;
+using AAEmu.Game.Models.Game.Skills.Effects;
+using AAEmu.Game.Models.Game.Skills.Templates;
 using AAEmu.Game.Models.Game.Units;
 using AAEmu.Game.Models.Game.World.Zones;
 using AAEmu.Game.Models.Tasks.Doodads;
@@ -74,7 +77,7 @@ public sealed class PlayerDoodadPlacementTests : IDisposable
                 FuncGroups = [new() { Id = PotatoStartPhase, GroupKindId = DoodadFuncGroups.DoodadFuncGroupKind.Start }]
             }
         });
-        SetField(typeof(WorldManager), WorldManager.Instance, "_worlds", new Dictionary<uint, InstanceWorld>
+        SetField(typeof(WorldManager), WorldManager.Instance, "_worlds", new System.Collections.Concurrent.ConcurrentDictionary<uint, InstanceWorld>
         {
             [0] = new()
         });
@@ -201,6 +204,55 @@ public sealed class PlayerDoodadPlacementTests : IDisposable
         Assert.Null(_placedDoodad);
         Assert.Equal(5, character.LaborPower);
         Assert.Equal(2, item.Count);
+    }
+
+    [Theory]
+    [InlineData(101, 51, 25890)]
+    [InlineData(49, 49, 24993)]
+    public void ItemChanger_ChargesOnlyOneSelectedSeedBatch(int initial, int remaining, uint nextGroup)
+    {
+        // Two completion notifications may arrive for one planting action.
+        var (player, seed) = CreateCharacterWithItem(15664, 0, 5);
+        seed.Count = initial;
+        const string type = nameof(DoodadFuncItemChanger);
+        SetField(typeof(DoodadManager), DoodadManager.Instance, "_funcsByGroups", new Dictionary<uint, List<DoodadFunc>>
+        {
+            [24993] = [new() { FuncType = nameof(DoodadFuncItemChangerUiOpen), PermId = 0 }]
+        });
+        SetField(typeof(DoodadManager), DoodadManager.Instance, "_phaseFuncs", new Dictionary<uint, List<DoodadPhaseFunc>>
+        {
+            [24993] = [new() { FuncType = type, FuncId = 1 }, new() { FuncType = type, FuncId = 2 }]
+        });
+        SetField(typeof(DoodadManager), DoodadManager.Instance, "_phaseFuncTemplates",
+            new Dictionary<string, Dictionary<uint, DoodadPhaseFuncTemplate>> { [type] = new()
+            {
+                [1] = new DoodadFuncItemChanger { SkillId = 29236, ItemId = 15659, ItemCount = 50, NextPhase = 24994 },
+                [2] = new DoodadFuncItemChanger { SkillId = 29237, ItemId = 15664, ItemCount = 50, NextPhase = 25890 }
+            } });
+        SetField(typeof(SkillManager), SkillManager.Instance, "_skillReagents", new Dictionary<uint, SkillReagent>());
+        var doodad = new Doodad { IsVisible = true, FuncGroupId = 24993 };
+        var template = new SkillTemplate { Id = 29237, MaxRange = 5 };
+        var effect = new DoodadItemChangeEffect { Idx = 1 };
+        void Cast() => effect.Apply(player, null, doodad, null, null, new EffectSource(new Skill(template)), null, DateTime.UtcNow);
+        Parallel.Invoke(Cast, Cast);
+        Assert.Equal(nextGroup, doodad.FuncGroupId);
+        Assert.Equal(remaining, seed.Count);
+    }
+
+    [Fact]
+    public void ReplacedPhaseTimerCannotAdvanceTheDoodadOrClearTheCurrentTimer()
+    {
+        var doodad = new Doodad { FuncGroupId = 24993 };
+        var old = new AAEmu.Game.Models.Tasks.Doodads.DoodadFuncTimerTask(null, doodad, 0, 24994);
+        doodad.FuncTask = old;
+        doodad.FuncGroupId = 25890;
+        var current = new AAEmu.Game.Models.Tasks.Doodads.DoodadFuncTimerTask(null, doodad, 0, 24995);
+        doodad.FuncTask = current;
+
+        old.Execute();
+
+        Assert.Equal(25890u, doodad.FuncGroupId);
+        Assert.Same(current, doodad.FuncTask);
     }
 
     private static (Character Character, Item Item) CreateCharacterWithItem(uint itemId, uint skillId, short labor)

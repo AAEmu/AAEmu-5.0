@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Numerics;
 using AAEmu.Game.Models.Game.Char;
 using AAEmu.Game.Models.Game.Quests;
@@ -15,6 +15,13 @@ public class UnitEvents
      *           Commented = Not Invoked!!!                 *
      ********************************************************/
 
+    public event Action<AAEmu.Game.Models.StaticValues.GamePointKind, int> GamePointsGained;
+
+    internal void RaiseGamePointsGained(AAEmu.Game.Models.StaticValues.GamePointKind kind, int amount)
+    {
+        if (amount > 0) GamePointsGained?.Invoke(kind, amount);
+    }
+
     public EventHandler<OnAttackArgs> OnAttack = delegate { }; //Double check this one
     public EventHandler<OnAttackedArgs> OnAttacked = delegate { }; //Double check this one
     public EventHandler<OnDamageArgs> OnDamage = delegate { };
@@ -24,14 +31,14 @@ public class UnitEvents
     public EventHandler<OnDamagedArgs> OnDamagedRanged = delegate { };
     public EventHandler<OnDamagedArgs> OnDamagedSpell = delegate { };
     public EventHandler<OnDamagedArgs> OnDamagedSiege = delegate { };
-    //public EventHandler<OnLandingArgs> OnLanding = delegate { }; //Assume this is for falling?
+    public EventHandler<OnLandingArgs> OnLanding = delegate { };
     //public EventHandler<OnStartedArgs> OnStarted = delegate { }; // I think this belongs part of effect
     public EventHandler<OnMovementArgs> OnMovement = delegate { }; // Only for walking? Or Movement in general?
     public EventHandler<OnChannelingCancelArgs> OnChannelingCancel = delegate { }; //This one might need fixing
     //public EventHandler<OnRemoveOnDamagedArgs> OnRemoveOnDamaged = delegate { }; // Covered by OnDamaged? Maybe?
     public EventHandler<OnUnmountArgs> OnUnmount = delegate { };
     public EventHandler<OnKillArgs> OnKill = delegate { };
-    //public EventHandler<OnDamagedCollisionArgs> OnDamagedCollision = delegate { };//I think for ships
+    public EventHandler<OnDamagedCollisionArgs> OnDamagedCollision = delegate { };
     //public EventHandler<OnImmortalityArgs> OnImmortality = delegate { }; //When unit goes invuln?
     //public EventHandler<OnTimeArgs> OnTime = delegate { }; //Event for effect?
     //public EventHandler<OnTimeArgs> OnTime = delegate { }; //Add it if needed, but I think OnKill is fine?
@@ -150,6 +157,8 @@ public class OnItemGroupUseArgs : EventArgs
 public class OnInteractionArgs : EventArgs
 {
     public uint DoodadId { get; set; } // Doodad.TemplateId
+    public WorldInteractionType Interaction { get; init; }
+    internal bool SharedWithTeam { get; set; }
     public ICharacter SourcePlayer { get; set; }
 }
 
@@ -258,7 +267,7 @@ public class OnAttackArgs : EventArgs
 
 public class OnAttackedArgs : EventArgs
 {
-    // Empty
+    public Unit Attacker { get; set; }
 }
 
 public class OnDamageArgs : EventArgs
@@ -337,7 +346,8 @@ public class OnKillArgs : EventArgs
 
 public class OnDamagedCollisionArgs : EventArgs
 {
-    // Empty
+    public int Amount { get; init; }
+    public float Impact { get; init; }
 }
 
 public class OnImmortalityArgs : EventArgs

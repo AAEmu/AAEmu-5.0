@@ -1,5 +1,4 @@
 using System.Collections.Generic;
-using System.Linq;
 
 namespace AAEmu.Game.Models.Game.Skills.Buffs;
 
@@ -18,12 +17,14 @@ public class BuffTolerance
 
     public BuffToleranceStep GetFirstStep()
     {
-        return Steps.First();
+        return Steps[0];
     }
 
     public BuffToleranceStep GetStepAfter(BuffToleranceStep step)
     {
-        // TODO: Handle no more
-        return Steps.First(st => st.Id > step.Id);
+        foreach (var next in Steps)
+            if (next.Id > step.Id)
+                return next;
+        return Steps[0];
     }
 }

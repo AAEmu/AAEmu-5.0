@@ -151,6 +151,9 @@ public class GameScheduleManager : Singleton<GameScheduleManager>
         return CheckPeriodStatus(ids);
     }
 
+    internal bool HasNpcSchedule(uint spawnerType) =>
+        _gameScheduleSpawnerIds?.ContainsKey((int)spawnerType) == true;
+
     /// <summary>
     /// Returns an enum that shows the overall period status for all GameSchedules associated with the specified doodadId.
     /// If the doodadId is not found, returns <see cref="PeriodStatus.NotFound"/>.

@@ -15,6 +15,34 @@ namespace AAEmu.UnitTests.Game.Core.Packets.G2C;
 public class SCUnitStatePacketTests
 {
     [Fact]
+    public void Write_NpcNearSpawner_SendsResolvedHeightWithoutChangingPosition()
+    {
+        var npc = new Npc
+        {
+            Template = new NpcTemplate(),
+            Spawner = new NpcSpawner { Position = new WorldSpawnPosition { X = 20, Y = 30, Z = 22 } }
+        };
+        npc.Ai = new BigMonsterRoamingAiCharacter { Owner = npc };
+        npc.Ai.HeightState.SwitchToInteriorFloor(20f, 20f);
+        npc.Transform.Local.SetPosition(20, 30, 20);
+
+        var packet = new SCUnitStatePacket(npc).Write(new PacketStream());
+        packet.Pos = 0;
+        packet.ReadBc();     // Object ID
+        packet.ReadString(); // Name
+        packet.ReadByte();   // World
+        packet.ReadByte();   // Unit type
+        packet.ReadBc();     // NPC object ID
+        packet.ReadUInt32(); // Template ID
+        packet.ReadUInt32(); // Owner ID
+        packet.ReadByte();   // Client driven
+        packet.ReadString(); // Owner name
+
+        Assert.Equal(20f, packet.ReadPosition().z, 2);
+        Assert.Equal(20f, npc.Transform.Local.Position.Z);
+    }
+
+    [Fact]
     public void Write_NpcTemplatePassive_IsSerializedOnlyAsAPassive()
     {
         var buffs = new Mock<IBuffs>();

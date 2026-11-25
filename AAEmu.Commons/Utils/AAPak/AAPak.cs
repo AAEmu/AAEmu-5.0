@@ -1380,15 +1380,21 @@ public class AAPak
     public Stream ExportFileAsStreamCloned(string fileName)
     {
         AAPakFileInfo file = nullAAPakFileInfo;
-        if (GetFileByName(fileName, ref file) == true)
+        return GetFileByName(fileName, ref file) ? ExportFileAsStreamCloned(file) : new MemoryStream();
+    }
+
+    public Stream ExportFileAsStreamCloned(AAPakFileInfo file)
+    {
+        var fs = new FileStream(_gpFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
         {
-#pragma warning disable CA2000 // Dispose objects before losing scope
-            var fs = new FileStream(_gpFilePath, FileMode.Open, FileAccess.Read);
-#pragma warning restore CA2000 // Dispose objects before losing scope
-            if (fs.Length > 0)
-                return new SubStream(fs, file.offset, file.size);
+            return new SubStream(fs, file.offset, file.size, leaveOpen: false);
         }
-        return new MemoryStream();
+        catch
+        {
+            fs.Dispose();
+            throw;
+        }
     }
 
 

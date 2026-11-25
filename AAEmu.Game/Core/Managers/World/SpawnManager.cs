@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -25,6 +25,8 @@ using AAEmu.Game.Models.Game.Units;
 using AAEmu.Game.Models.Game.Units.slaves;
 using AAEmu.Game.Models.Game.World;
 using AAEmu.Game.Models.Game.World.Transform;
+using AAEmu.Game.Models;
+using AAEmu.Game.Services;
 using AAEmu.Game.Utils;
 
 using NLog;
@@ -49,6 +51,41 @@ public class SpawnManager : Singleton<SpawnManager>
     private readonly ConcurrentDictionary<uint, ZoneNpcLevelRange> _zoneNpcLevelRanges = new();
     private readonly ConcurrentBag<Doodad> _playerDoodads = [];
     private readonly HashSet<WorldDoodadKey> _persistedWorldDoodadKeys = new();
+    private readonly ConcurrentDictionary<uint, ClientNpcPlacementCatalog> _clientPlacements = new();
+    private readonly ConcurrentDictionary<uint, ZoneNpcPopulation> _zonePopulations = new();
+    private readonly object _populationRegistry = new();
+
+    public void ActivateNpcZone(Models.Game.World.World world, uint zoneKey)
+    {
+        if (world == null || !_clientPlacements.TryGetValue(world.TemplateId, out var catalog)
+            || catalog.InZone(zoneKey) is not { } placements)
+            return;
+        if (!_zonePopulations.TryGetValue(world.Id, out var population))
+        {
+            lock (_populationRegistry)
+            {
+                if (WorldManager.Instance.GetWorld(world.Id) != world)
+                    return;
+                population = _zonePopulations.GetOrAdd(world.Id, static (id, template) => new ZoneNpcPopulation(id, template), world.Template);
+            }
+        }
+        population.Activate(zoneKey, placements);
+    }
+
+    public void RemoveNpcWorld(uint worldId)
+    {
+        ZoneNpcPopulation population;
+        lock (_populationRegistry)
+            _zonePopulations.TryRemove(worldId, out population);
+        population?.Stop();
+    }
+
+    internal void TickNpcZones()
+    {
+        var now = Environment.TickCount64;
+        foreach (var entry in _zonePopulations)
+            entry.Value.Tick(now);
+    }
 
     private readonly record struct WorldDoodadKey(uint SourceTemplateId, long X, long Y, long Z);
     private readonly record struct ZoneNpcLevelRange(int MinLevel, int MaxLevel, int SampleCount);
@@ -58,22 +95,13 @@ public class SpawnManager : Singleton<SpawnManager>
 
     public void Update()
     {
-        foreach (var (worldId, worldSpawners) in _npcSpawners)
+        foreach (var world in _npcSpawners)
         {
-            // Фильтрация спавнеров
-            //Logger.Debug($"Processed in world {worldId} {worldSpawners.Values.Count} spawners...");
-            var activeSpawners = worldSpawners.Values.SelectMany(x => x)
-                .Where(spawner => spawner.Template != null && IsSpawnerActive(spawner))
-                .ToList();
-
-            //// Последовательная обработка спавнеров
-            //if (worldId == 0)
-            //{
-            //    Logger.Debug($"Processed {activeSpawners.Count} active spawners...");
-            //}
-            foreach (var npcSpawner in activeSpawners)
+            foreach (var entry in world.Value)
             {
-                npcSpawner.Update();
+                foreach (var spawner in entry.Value)
+                    if (spawner.Template != null && IsSpawnerActive(spawner))
+                        spawner.Update();
             }
         }
     }
@@ -264,6 +292,12 @@ public class SpawnManager : Singleton<SpawnManager>
     /// </summary>
     private void LoadNpcSpawns(Models.Game.World.World world, string worldPath)
     {
+        if (AppConfiguration.Instance.World.ClientNpcSpawnEnabled)
+        {
+            var client = ClientNpcPlacementCatalog.Load(world);
+            if (client.Count > 0)
+                _clientPlacements[world.TemplateId] = client;
+        }
         var npcFiles = GetSpawnFiles(worldPath, "npc_spawns*.json");
         if (npcFiles == null || npcFiles.Length == 0)
             return;
@@ -314,6 +348,8 @@ public class SpawnManager : Singleton<SpawnManager>
             }
 
             SetupNpcSpawnerPosition(world, npcSpawnerFromFile);
+            if (_clientPlacements.TryGetValue(world.TemplateId, out var catalog) && catalog.Covers(npcSpawnerFromFile))
+                continue;
             AddNpcSpawner(npcSpawnerFromFile);
         }
     }
@@ -439,18 +475,14 @@ public class SpawnManager : Singleton<SpawnManager>
         }
         else
         {
-            var spawners = new List<NpcSpawner>();
+            var byPlacement = _npcEventSpawners[(byte)npcSpawner.Position.WorldId];
             foreach (var id in npcSpawner.NpcSpawnerIds)
             {
-                npcSpawner.Id = id;
-                npcSpawner.Template = new NpcSpawnerTemplate(id, npcSpawner.UnitId);
-                foreach (var n in npcSpawner.Template.Npcs)
-                {
-                    n.Position = npcSpawner.Position;
-                }
+                var placements = byPlacement.GetOrAdd(id, static _ => []);
+                lock (placements)
+                    if (!placements.Contains(npcSpawner))
+                        placements.Add(npcSpawner);
             }
-            spawners.Add(npcSpawner);
-            _npcEventSpawners[(byte)npcSpawner.Position.WorldId].TryAdd(_nextId, spawners);
             _nextId++;
         }
 
@@ -968,6 +1000,14 @@ public class SpawnManager : Singleton<SpawnManager>
                     spawner.Id = _nextId;
                     spawner.Position.WorldId = world.Id;
                     spawner.Position.ZoneId = WorldManager.Instance.GetZoneId(world.Id, spawner.Position.X, spawner.Position.Y);
+                    try
+                    {
+                        LiftGraph.Bind(world, spawner);
+                    }
+                    catch (System.Xml.XmlException ex)
+                    {
+                        Logger.Warn(ex, "Cannot load lift graph {0:X} in {1}", spawner.EntityGuid, world.Name);
+                    }
                     gimmickSpawners.TryAdd(_nextId, spawner);
                     _nextId++;
                 }
@@ -1577,22 +1617,51 @@ public class SpawnManager : Singleton<SpawnManager>
     /// </summary>
     public List<NpcSpawner> GetNpcSpawner(uint spawnerId, byte worldId)
     {
-        var ret = new List<NpcSpawner>();
-        if (_npcEventSpawners.TryGetValue(worldId, out var npcEventSpawners))
+        return GetJsonEventSpawners(spawnerId, worldId, worldId);
+    }
+
+    private List<NpcSpawner> GetJsonEventSpawners(uint placementId, byte templateId, uint instanceId)
+    {
+        var result = new List<NpcSpawner>();
+        if (_npcEventSpawners.TryGetValue(templateId, out var placements) && placements.TryGetValue(placementId, out var records))
+            lock (records)
+                foreach (var record in records)
+                    result.Add(CreateEventSpawner(record, placementId, instanceId));
+        return result;
+    }
+
+    internal static NpcSpawner CreateEventSpawner(NpcSpawner record, uint placementId, uint instanceId)
+    {
+        var position = record.Position.Clone();
+        position.WorldId = instanceId;
+        var template = new NpcSpawnerTemplate(placementId, record.UnitId);
+        var member = template.Npcs[0];
+        member.UnitId = record.UnitId;
+        member.Position = position;
+        return new NpcSpawner
         {
-            foreach (var spawners in npcEventSpawners.Values)
+            Id = placementId, SpawnerId = placementId, UnitId = record.UnitId, Count = record.Count,
+            Position = position, Template = template, NpcSpawnerIds = [placementId], ClientMember = member,
+            FollowPath = record.FollowPath, FollowNpc = record.FollowNpc, DespawnTime = record.DespawnTime
+        };
+    }
+
+    public List<NpcSpawner> GetNpcSpawnerForInstance(uint placementId, Models.Game.World.World world)
+    {
+        if (world == null)
+            return [];
+        if (_clientPlacements.TryGetValue(world.TemplateId, out var catalog) && catalog.Get(placementId) is { } placement)
+        {
+            if (placement.TowerDefOnly)
             {
-                foreach (var spawner in spawners)
-                {
-                    if (spawner.Id != spawnerId) continue;
-                    spawner.Template.Npcs[^1].MemberId = spawner.UnitId;
-                    spawner.Template.Npcs[^1].UnitId = spawner.UnitId;
-                    spawner.Template.Npcs[^1].MemberType = "Npc";
-                    ret.Add(spawner);
-                }
+                var configured = GetJsonEventSpawners(placementId, (byte)world.TemplateId, world.Id);
+                if (configured.Count > 0)
+                    return configured;
             }
+            return [ZoneNpcPopulation.CreateSpawner(placement, world.Id)];
         }
-        return ret;
+
+        return GetJsonEventSpawners(placementId, (byte)world.TemplateId, world.Id);
     }
 
     /// <summary>

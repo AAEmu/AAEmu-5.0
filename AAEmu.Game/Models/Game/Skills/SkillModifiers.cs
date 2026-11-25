@@ -1,5 +1,5 @@
-﻿using System.Collections.Generic;
-using System.Linq;
+using System.Collections.Generic;
+
 using AAEmu.Game.Core.Managers;
 using AAEmu.Game.Models.Game.Skills.Static;
 using AAEmu.Game.Models.Game.Units;
@@ -8,8 +8,10 @@ namespace AAEmu.Game.Models.Game.Skills;
 
 public class SkillModifiers
 {
-    private Dictionary<uint, List<SkillModifier>> _modifiersBySkillId;
-    private Dictionary<uint, List<SkillModifier>> _modifiersByTagId;
+    private readonly Dictionary<uint, List<SkillModifier>> _modifiersBySkillId;
+    private readonly Dictionary<uint, List<SkillModifier>> _modifiersByTagId;
+
+    private readonly object _sync = new();
 
     public SkillModifiers()
     {
@@ -27,57 +29,56 @@ public class SkillModifiers
 
     public double ApplyModifiers(uint skillId, SkillAttribute attribute, double baseValue)
     {
-        double endValue = baseValue;
-
-        List<SkillModifier> modifiers = GetModifiersForSkillIdWithAttribute(skillId, attribute).OrderBy(mod => mod.UnitModifierType).ToList();
-
-        foreach (var tag in SkillManager.Instance.GetSkillTags(skillId))
+        lock (_sync)
         {
-            modifiers.AddRange(GetModifiersForTagIdWithAttribute(tag, attribute));
+            if (_modifiersBySkillId.TryGetValue(skillId, out var direct))
+            {
+                // Direct flat modifiers precede percentages. Tag modifiers follow in authored order.
+                baseValue = Apply(direct, attribute, baseValue, UnitModifierType.Value);
+                baseValue = Apply(direct, attribute, baseValue, UnitModifierType.Percent);
+            }
+            if (_modifiersByTagId.Count != 0)
+                foreach (var tag in SkillManager.Instance.GetSkillTags(skillId))
+                    if (_modifiersByTagId.TryGetValue(tag, out var modifiers))
+                        baseValue = Apply(modifiers, attribute, baseValue, null);
+            return baseValue;
         }
+    }
 
+    private static double Apply(List<SkillModifier> modifiers, SkillAttribute attribute, double value, UnitModifierType? type)
+    {
         foreach (var modifier in modifiers)
         {
+            if (modifier.SkillAttribute != attribute || (type.HasValue && modifier.UnitModifierType != type)) continue;
             switch (modifier.UnitModifierType)
             {
-                case UnitModifierType.Percent:
-                    endValue += (endValue * (modifier.Value / 100.0f));
-                    break;
-                case UnitModifierType.Value:
-                    endValue += modifier.Value;
-                    break;
+                case UnitModifierType.Percent: value += value * (modifier.Value / 100.0f); break;
+                case UnitModifierType.Value: value += modifier.Value; break;
             }
         }
-
-        return endValue;
+        return value;
     }
 
-    public List<SkillModifier> GetModifiersForSkillIdWithAttribute(uint skillId, SkillAttribute attribute)
-    {
-        var modifiers = GetModifiersForSkillId(skillId);
-        if (modifiers == null) return new List<SkillModifier>();
-        return modifiers.Where(mod => mod.SkillAttribute == attribute).ToList();
-    }
+    public List<SkillModifier> GetModifiersForSkillIdWithAttribute(uint skillId, SkillAttribute attribute) =>
+        Snapshot(_modifiersBySkillId, skillId, attribute) ?? [];
 
-    public List<SkillModifier> GetModifiersForTagIdWithAttribute(uint tagId, SkillAttribute attribute)
-    {
-        var modifiers = GetModifiersForTagId(tagId);
-        if (modifiers == null) return new List<SkillModifier>();
-        return modifiers.Where(mod => mod.SkillAttribute == attribute).ToList();
-    }
+    public List<SkillModifier> GetModifiersForTagIdWithAttribute(uint tagId, SkillAttribute attribute) =>
+        Snapshot(_modifiersByTagId, tagId, attribute) ?? [];
 
-    public List<SkillModifier> GetModifiersForSkillId(uint skillId)
-    {
-        if (_modifiersBySkillId.TryGetValue(skillId, out var id))
-            return id;
-        return null;
-    }
+    public List<SkillModifier> GetModifiersForSkillId(uint skillId) => Snapshot(_modifiersBySkillId, skillId, null);
 
-    public List<SkillModifier> GetModifiersForTagId(uint tagId)
+    public List<SkillModifier> GetModifiersForTagId(uint tagId) => Snapshot(_modifiersByTagId, tagId, null);
+
+    private List<SkillModifier> Snapshot(Dictionary<uint, List<SkillModifier>> source, uint id, SkillAttribute? filter)
     {
-        if (_modifiersByTagId.TryGetValue(tagId, out var id))
-            return id;
-        return null;
+        lock (_sync)
+        {
+            if (!source.TryGetValue(id, out var modifiers)) return null;
+            var result = new List<SkillModifier>(modifiers.Count);
+            foreach (var modifier in modifiers)
+                if (filter == null || modifier.SkillAttribute == filter) result.Add(modifier);
+            return result;
+        }
     }
 
     public void AddModifiers(uint ownerId)
@@ -103,27 +104,32 @@ public class SkillModifiers
 
     public void AddModifier(SkillModifier modifier)
     {
-        if (modifier.SkillId > 0)
+        lock (_sync)
         {
-            if (!_modifiersBySkillId.ContainsKey(modifier.SkillId))
-                _modifiersBySkillId.Add(modifier.SkillId, new List<SkillModifier>());
-            _modifiersBySkillId[modifier.SkillId].Add(modifier);
+            Add(_modifiersBySkillId, modifier.SkillId, modifier);
+            Add(_modifiersByTagId, modifier.TagId, modifier);
         }
+    }
 
-        if (modifier.TagId > 0)
-        {
-            if (!_modifiersByTagId.ContainsKey(modifier.TagId))
-                _modifiersByTagId.Add(modifier.TagId, new List<SkillModifier>());
-            _modifiersByTagId[modifier.TagId].Add(modifier);
-        }
+    private static void Add(Dictionary<uint, List<SkillModifier>> table, uint key, SkillModifier modifier)
+    {
+        if (key == 0) return;
+        if (!table.TryGetValue(key, out var list)) table[key] = list = [];
+        list.Add(modifier);
     }
 
     public void RemoveModifier(SkillModifier modifier)
     {
-        if (_modifiersBySkillId.ContainsKey(modifier.SkillId))
-            _modifiersBySkillId[modifier.SkillId].Remove(modifier);
+        lock (_sync)
+        {
+            Remove(_modifiersBySkillId, modifier.SkillId, modifier);
+            Remove(_modifiersByTagId, modifier.TagId, modifier);
+        }
+    }
 
-        if (_modifiersByTagId.ContainsKey(modifier.TagId))
-            _modifiersByTagId[modifier.TagId].Remove(modifier);
+    private static void Remove(Dictionary<uint, List<SkillModifier>> table, uint key, SkillModifier modifier)
+    {
+        if (table.TryGetValue(key, out var list) && list.Remove(modifier) && list.Count == 0)
+            table.Remove(key);
     }
 }

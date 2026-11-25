@@ -1,4 +1,4 @@
-﻿using AAEmu.Game.Models.Game.Char;
+using AAEmu.Game.Models.Game.Char;
 using AAEmu.Game.Models.Game.NPChar;
 using AAEmu.Game.Models.Game.Units;
 using NLog;
@@ -81,7 +81,7 @@ public static class SkillTlIdManager
             }
 
             AssignedTl[tlId] = false;
-            // AssignedUnit[tlId] = null;
+            AssignedUnit[tlId] = null;
         }
     }
 

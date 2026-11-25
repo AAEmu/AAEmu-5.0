@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 using AAEmu.Game.Core.Managers;
 using AAEmu.Game.Models.Game.Char;
@@ -14,6 +14,28 @@ public class QuestAct : IComparable<QuestAct>, IQuestAct
     /// Same as Template.ActId
     /// </summary>
     public uint Id => Template?.ActId ?? 0;
+    private bool _watchingGamePoints;
+
+    internal void WatchGamePoints(UnitEvents events, bool enabled)
+    {
+        lock (this)
+        {
+            if (_watchingGamePoints == enabled) return;
+            _watchingGamePoints = enabled;
+            if (enabled) events.GamePointsGained += OnGamePointsGained;
+            else events.GamePointsGained -= OnGamePointsGained;
+        }
+    }
+
+    private void OnGamePointsGained(AAEmu.Game.Models.StaticValues.GamePointKind kind, int amount)
+    {
+        lock (this)
+        {
+            if (_watchingGamePoints && Template is Acts.QuestActObjGainPoints objective && objective.Kind == kind)
+                objective.AddObjective(this, amount);
+        }
+    }
+
     public uint DetailId => Template?.DetailId ?? 0;
     public string DetailType { get; set; }
 

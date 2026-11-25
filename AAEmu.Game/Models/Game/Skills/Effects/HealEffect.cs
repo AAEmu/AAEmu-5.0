@@ -1,4 +1,5 @@
-﻿using System;
+using System;
+using AAEmu.Game.Models.Game.Items.Procs;
 
 using AAEmu.Commons.Utils;
 using AAEmu.Game.Core.Managers;
@@ -148,6 +149,10 @@ public class HealEffect : EffectTemplate
         trg.Hp += value;
         trg.Hp = Math.Min(trg.Hp, trg.MaxHp);
         trg.BroadcastPacket(new SCUnitPointsPacket(trg.ObjId, trg.Hp, trg.Mp, trg.HighAbilityRsc), true);
+
+        if (trg.Hp > oldHp && caster is Unit { Procs: { } procs })
+            foreach (var kind in ItemProcRules.HealKinds(criticalHeal))
+                procs.RollProcsForKind(kind, trg, source?.Skill ?? source?.ProcOrigin);
 
         trg.Events.OnHealed(this, new OnHealedArgs { Healer = (Unit)caster, HealAmount = value });
         trg.PostUpdateCurrentHp(trg, oldHp, trg.Hp, KillReason.Unknown);

@@ -15,7 +15,8 @@ namespace AAEmu.Game.Models.CryEngine.Readers;
 public class AreasMissionReader(System.IO.Stream rawStream, uint zoneId) : BaiReader(rawStream, zoneId)
 {
     private static Logger Logger { get; set; } = LogManager.GetCurrentClassLogger();
-    public static int BaiAreasFileVersion = 21;
+    public const int BaiAreasFileVersion = 22;
+    private int _version;
 
     public List<AiShape> ForbiddenAreasList { get; } = [];
     public List<SpecialArea> NavigationModifiers { get; } = [];
@@ -26,7 +27,7 @@ public class AreasMissionReader(System.IO.Stream rawStream, uint zoneId) : BaiRe
     public List<Vector3> Points { get; } = [];
 
     // Helpers to remove duplicates
-    public static ConcurrentBag<string> UsedAreaNames { get; set; } = [];
+    private readonly HashSet<string> _areaNames = new(StringComparer.Ordinal);
 
     //
 
@@ -34,6 +35,7 @@ public class AreasMissionReader(System.IO.Stream rawStream, uint zoneId) : BaiRe
     {
         if (version > BaiAreasFileVersion)
             throw new GameException($"Wrong Areas BAI file version {version}, expected {BaiAreasFileVersion}");
+        _version = version;
     }
 
     protected override void ReadFromFile()
@@ -113,10 +115,9 @@ public class AreasMissionReader(System.IO.Stream rawStream, uint zoneId) : BaiRe
         polygonArea.Height = Reader.ReadSingle();
         polygonArea.AiLightLevel = (AiLightLevel)Reader.ReadInt32();
 
-        if (IgnoreDuplicateAreaNames == false || !UsedAreaNames.Contains(polygonArea.Name))
+        if (!IgnoreDuplicateAreaNames || _areaNames.Add(polygonArea.Name))
         {
             DesignerPathsList.Add(polygonArea);
-            UsedAreaNames.Add(polygonArea.Name);
         }
     }
 
@@ -134,7 +135,7 @@ public class AreasMissionReader(System.IO.Stream rawStream, uint zoneId) : BaiRe
         _ = Reader.ReadSingle(); // junk?
 
         specialArea.Height = Reader.ReadSingle();
-        if (BaiAreasFileVersion <= 0x10)
+        if (_version <= 0x10)
         {
             _ = Reader.ReadSingle(); // junk?
         }
@@ -143,16 +144,15 @@ public class AreasMissionReader(System.IO.Stream rawStream, uint zoneId) : BaiRe
         specialArea.MaxZ = Reader.ReadSingle();
         specialArea.MinZ = Reader.ReadSingle();
         specialArea.BuildingId = Reader.ReadInt32();
-        if (BaiAreasFileVersion >= 0x12)
+        if (_version >= 0x12)
         {
             specialArea.AiLightLevel = (AiLightLevel)Reader.ReadByte();
         }
 
         ReadPoints(specialArea.Points);
-        if (IgnoreDuplicateAreaNames == false || !UsedAreaNames.Contains(specialArea.Name))
+        if (!IgnoreDuplicateAreaNames || _areaNames.Add(specialArea.Name))
         {
             NavigationModifiers.Add(specialArea);
-            UsedAreaNames.Add(specialArea.Name);
         }
     }
 
@@ -171,9 +171,8 @@ public class AreasMissionReader(System.IO.Stream rawStream, uint zoneId) : BaiRe
             aiShape.Points.Add(ReadVector3());
         }
 
-        if (IgnoreDuplicateAreaNames && UsedAreaNames.Contains(aiShape.Name))
+        if (IgnoreDuplicateAreaNames && !_areaNames.Add(aiShape.Name))
             return;
-        UsedAreaNames.Add(aiShape.Name);
 
         switch (forbiddenArea)
         {

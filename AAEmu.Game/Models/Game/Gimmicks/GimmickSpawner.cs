@@ -42,6 +42,8 @@ public class GimmickSpawner : Spawner<Gimmick>
 
     public uint GimmickId { get; set; } // here we mean TemplateId
     public long EntityGuid { get; set; }
+    internal LiftGraph LiftGraph { get; set; }
+    internal Vector2 LiftOrigin { get; set; }
     public float WaitTime { get; set; }
     public float TopZ { get; set; }
     public float MiddleZ { get; set; }

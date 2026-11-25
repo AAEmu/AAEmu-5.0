@@ -17,6 +17,7 @@ using AAEmu.Game.Core.Managers.World;
 using AAEmu.Game.Core.Packets.G2C;
 using AAEmu.Game.Models.CryEngine.Entities;
 using AAEmu.Game.Models.CryEngine.Mission;
+using AAEmu.Game.Models.Game.AI.v2.Behaviors.Common;
 using AAEmu.Game.Models.Game.DoodadObj;
 using AAEmu.Game.Models.Game.Skills;
 using AAEmu.Game.Models.Game.Skills.SkillControllers;
@@ -502,6 +503,9 @@ public partial class Npc
 
     private DateTime _lastWorldMeshAttempt = DateTime.MinValue;
     private static readonly TimeSpan WorldMeshAttemptCooldown = TimeSpan.FromSeconds(1);
+    private DateTime _walkerBlockedSince = DateTime.MinValue;
+    private DateTime _nextBlockedMovementLog = DateTime.MinValue;
+    private readonly NpcWalkerCollision.Probe _walkerCollisionProbe = new();
 
     private DetourState _detourState;
     protected DetourState DetourState => _detourState ??= new DetourState();
@@ -512,7 +516,6 @@ public partial class Npc
     private DoodadQueryCacheState _doodadQueryCache;
     private WorldObstacleQueryCacheState _worldObstacleQueryCache;
     private NpcQueryCacheState _npcQueryCache;
-    private MovementHeightCacheState _movementHeightCache;
     private readonly List<LocalAvoidanceObstacle> _localObstacleBuffer = new(16);
     private readonly List<Doodad> _cachedDoodadScratch = new(16);
     private readonly List<ObstacleDataDescriptor> _cachedWorldObstacleScratch = new(16);
@@ -662,7 +665,6 @@ public partial class Npc
         var passRadius = GetEffectivePassRadius();
         var doodadObstacleCount = 0;
         var worldObstacleCount = 0;
-        var npcObstacleCount = 0;
 
         var doodadStartTicks = perfTimings != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
         foreach (var doodad in GetNearbyDoodadsForPathfinding(fromPosition, searchRadius))
@@ -727,49 +729,8 @@ public partial class Npc
             perfTimings.WorldObstacleCount += worldObstacleCount;
         }
 
-        var npcSearchRadius = Math.Max(PathfindingConfig.NpcSearchRadius, stepDistance + PathfindingConfig.LookAheadDistance);
-        var npcObstacleStartTicks = perfTimings != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
-        var regionObjectCount = 0; // Region.ObjectCount not available in this codebase
-        var skipNpcAvoidance = regionObjectCount > PathfindingConfig.SkipNpcAvoidanceIfRegionObjectCountExceeds;
-        if (skipNpcAvoidance)
-        {
-            LogPathfindingDebug($"NPC {ObjId}: Skipping NPC avoidance due to high region object count ({regionObjectCount})");
-        }
-        else
-        {
-            foreach (var npc in GetNearbyNpcsForPathfinding(fromPosition, npcSearchRadius))
-            {
-                if (npc == null || npc.ObjId == ObjId || npc.IsDead || npc.Transform == null)
-                    continue;
-
-                var npcRadius = npc.ModelSize > 0 ? npc.ModelSize : 1.5f;
-                var obstacle = new LocalAvoidanceObstacle
-                {
-                    SourceId = npc.ObjId,
-                    Kind = LocalObstacleKind.Npc,
-                    Position = npc.Transform.World.Position,
-                    Radius = npcRadius,
-                    HardRadius = npcRadius + passRadius,
-                    SoftRadius = npcRadius + Math.Max(PathfindingConfig.PathRadius, passRadius) + PathfindingConfig.AvoidanceRadius,
-                    Weight = 1.5f,
-                    AllowedOverlap = 0.05f
-                };
-
-                if (!IsObstacleRelevantForLocalAvoidance(fromPosition, lookAheadTarget, obstacle))
-                    continue;
-
-                result.Add(obstacle);
-                npcObstacleCount++;
-
-                if (npcObstacleCount >= PathfindingConfig.MaxNearbyNpcObstacles)
-                    break;
-            }
-        }
-        if (perfTimings != null && npcObstacleStartTicks != 0)
-        {
-            perfTimings.NpcObstacleTicks += System.Diagnostics.Stopwatch.GetTimestamp() - npcObstacleStartTicks;
-            perfTimings.NpcObstacleCount += npcObstacleCount;
-        }
+        // ArcheageZones' ground walker clips against static brushes; treating nearby
+        // NPCs as hard circular obstacles deadlocks crowds in narrow stairways.
 
         if (perfTimings != null && collectionStartTicks != 0)
         {
@@ -1081,6 +1042,14 @@ public partial class Npc
 
     private bool IsObstacleRelevantForLocalAvoidance(Vector3 fromPosition, Vector3 lookAheadTarget, LocalAvoidanceObstacle obstacle)
     {
+        // NPCs on another floor must not form a 2D collision wall across this route.
+        if (obstacle.Kind == LocalObstacleKind.Npc &&
+            UsesGroundSurface &&
+            MathF.Abs(fromPosition.Z - obstacle.Position.Z) > 1.75f)
+        {
+            return false;
+        }
+
         var influenceRadius = obstacle.SoftRadius;
         var influenceRadiusSquared = influenceRadius * influenceRadius;
         var currentDistanceSquared = DistanceSquared2D(fromPosition, obstacle.Position);
@@ -1403,15 +1372,30 @@ public partial class Npc
         start.Z = GetFastGeoValidationHeight(from);
 
         var end = to;
-        end.Z = GetFastGeoValidationHeight(to);
+        if (UsesGroundSurface && ParentWorld != null)
+        {
+            if (!TryResolveMovementSurface(to, from.Z, out var surface))
+                return false;
+            end.Z = surface.Height;
+        }
+        else
+        {
+            end.Z = GetFastGeoValidationHeight(to);
+        }
 
         var extraRadius = Math.Max(ModelSize, PathfindingConfig.MinModelSize) * 0.5f;
         var pointBlocked = IsMovementPointBlocked(end, out _);
-        var geodataBlocked = pointBlocked ||
-                             geoData.IsSegmentBlocked(start, end, extraRadius);
+        var segmentBlocked = geoData.IsSegmentBlocked(ParentWorld, start, end, extraRadius);
+        var canStepOverLowObstacle = !pointBlocked && CanStepOverLowObstacle(start, end);
+        var geodataBlocked = pointBlocked || segmentBlocked;
         if (geodataBlocked)
         {
-            if (CanAllowRaisedShortMoveThroughGeodata(start, end, extraRadius))
+            if (canStepOverLowObstacle)
+            {
+                LogTargetedPathfindingDebug(
+                    $"allowing grounded step over low obstacle: start={FormatVector3(start)}, end={FormatVector3(end)}");
+            }
+            else if (CanAllowRaisedShortMoveThroughGeodata(start, end, extraRadius))
             {
                 LogTargetedPathfindingDebug(
                     $"allowing raised-layer short move despite geodata block: start={FormatVector3(start)}, end={FormatVector3(end)}, extraRadius={extraRadius:F2}");
@@ -1424,13 +1408,28 @@ public partial class Npc
         }
 
         if (ShouldUseStaticWorldCollisionValidation(start, end) &&
-            ParentWorld.IsStaticCollisionSegmentBlocked(start, end, MathF.Max(0.75f, extraRadius + 0.5f), out _))
+            ParentWorld.IsStaticCollisionSegmentBlocked(start, end, MathF.Max(0.75f, extraRadius + 0.5f), out _) &&
+            !canStepOverLowObstacle)
         {
             LogTargetedPathfindingDebug($"segment blocked by static collision: start={FormatVector3(start)}, end={FormatVector3(end)}, extraRadius={extraRadius:F2}");
             return false;
         }
 
         return true;
+    }
+
+    private bool CanStepOverLowObstacle(Vector3 start, Vector3 end)
+    {
+        if (!UsesGroundSurface || ParentWorld?.Template == null)
+            return false;
+
+        var heightChange = end.Z - start.Z;
+        if (MathF.Abs(heightChange) <= 0.01f)
+            return false;
+        if (heightChange > 0f)
+            return heightChange <= PathfindingConfig.MaxVerticalStepDelta;
+        // Descents: native drops freely; allow the step when the destination has a confirmed floor.
+        return NpcGroundResolver.HasSupportAt(ParentWorld, end, start.Z, end.Z);
     }
 
     private bool IsMovementPointWalkable(Vector3 point)
@@ -1450,9 +1449,25 @@ public partial class Npc
         allowedByRaisedIndoorLayer = false;
 
         var validationPoint = point;
-        validationPoint.Z = GetFastGeoValidationHeight(point);
+        if (UsesGroundSurface && ParentWorld != null)
+        {
+            if (!TryResolveMovementSurface(point, point.Z, out var surface))
+                return true;
+            validationPoint.Z = surface.Height;
+
+            // 2D forbidden footprints (areasmission) are routing data, not a step veto: native walks
+            // building and canopy footprints on their structure floors. A ground point with a confirmed
+            // support surface at the NPC's layer is walkable; without support the polygon still blocks.
+            if (NpcGroundResolver.HasSupportAt(ParentWorld, point, point.Z, surface.Height))
+                return false;
+        }
+        else
+        {
+            validationPoint.Z = GetFastGeoValidationHeight(point);
+        }
+
         return AiGeoDataManager.Instance.CheckImpossibleWalk(
-            validationPoint,
+            ParentWorld, validationPoint,
             GetRaisedIndoorValidationAnchorHeight(validationPoint),
             out allowedByRaisedIndoorLayer);
     }
@@ -1466,17 +1481,8 @@ public partial class Npc
         if (ParentWorld?.Template == null)
             return position.Z;
 
-        var heightState = Ai?.HeightState;
-        if (heightState is { IsInitialized: true })
-        {
-            if (heightState.LayerLocked)
-            {
-                if (heightState.AnchorKind == NpcHeightAnchorKind.InteriorFloor)
-                    return heightState.LastResolvedZ > 0f ? heightState.LastResolvedZ : heightState.AnchorZ;
-
-                return heightState.LastResolvedZ > 0f ? heightState.LastResolvedZ : position.Z;
-            }
-        }
+        if (Ai?.HeightState is { IsInitialized: true, LayerLocked: true } heightState)
+            return heightState.LastResolvedZ;
 
         var terrainHeight = ParentWorld.Template.GetHeight(position.X, position.Y);
         return position.Z < terrainHeight ? terrainHeight : position.Z;
@@ -1500,7 +1506,7 @@ public partial class Npc
         if (Ai?.HeightState is { IsInitialized: true } heightState &&
             heightState.AnchorKind == NpcHeightAnchorKind.InteriorFloor)
         {
-            return heightState.AnchorZ;
+            return heightState.LastResolvedZ;
         }
 
         var currentPosition = Transform.World.Position;
@@ -1576,214 +1582,50 @@ public partial class Npc
     }
 
     /// <summary>
-    /// Resolves the movement height for a NPC at the given probe position.
-    /// Adaptation: uses World.Template.GetHeight instead of WorldInstance.GetHeightUsingHeightMapDat.
+    /// Resolves the support surface for a grounded NPC at the given movement probe.
+    /// Flying, swimming and attached NPCs keep their own vertical movement.
     /// </summary>
-    private float ResolveMovementHeight(Vector3 heightProbe)
+    internal bool TryResolveMovementSurface(Vector3 destination, float currentZ, out NpcSpawnHeightResolution surface)
     {
-        var npc = Ai?.Owner;
-
-        // Recorded navmesh floor is the ground truth for cave/indoor movement.
-        if (npc != null && !npc.CanFly)
+        var world = ParentWorld;
+        if (CanFly)
         {
-            var navFloorZ = WorldManager.Instance.GetNearestNavFloor(npc.Transform.ZoneId, heightProbe.X, heightProbe.Y);
-            if (!float.IsNaN(navFloorZ))
+            var height = destination.Z;
+            if (CurrentAggroTarget == null && Transform.Parent == null)
             {
-                var terrainZ = ParentWorld?.Template?.GetHeight(heightProbe.X, heightProbe.Y) ?? 0f;
-                if (terrainZ == 0f || navFloorZ <= terrainZ + 0.5f)
-                    return navFloorZ;
+                height = Ai?.HeightState is { IsInitialized: true } state ? state.AnchorZ : Spawner?.Position.Z ?? currentZ;
+                if (world != null && world.TryGetTerrainHeight(destination.X, destination.Y, out var terrain))
+                    height = MathF.Max(height, terrain);
             }
+            surface = new(height, NpcHeightAnchorKind.Air);
+            return true;
         }
 
-        var isFlying = npc != null && npc.CanFly;
-        var hasAggro = npc?.CurrentAggroTarget != null;
-        var heightState = npc?.Ai?.HeightState;
-
-        bool useReferenceHeight;
-        if (npc == null)
+        // Transport-relative and swimming paths carry their own vertical motion.
+        if (Transform.Parent != null || NpcWaterSurfaceOverrides.ShouldUseDirectMovement(this))
         {
-            useReferenceHeight = false;
-        }
-        else if (isFlying)
-        {
-            useReferenceHeight = !hasAggro;
-        }
-        else
-        {
-            useReferenceHeight = true;
+            surface = new(destination.Z, NpcHeightAnchorKind.Unknown);
+            return true;
         }
 
-        var allowMovementHeightCache = true;
-        if (useReferenceHeight &&
-            heightState != null &&
-            heightState.LayerLocked &&
-            heightState.AnchorKind == NpcHeightAnchorKind.InteriorFloor)
-        {
-            allowMovementHeightCache = false;
-        }
-
-        if (useReferenceHeight &&
-            hasAggro &&
-            heightState != null &&
-            heightState.AnchorKind == NpcHeightAnchorKind.Terrain)
-        {
-            allowMovementHeightCache = false;
-        }
-
-        if (allowMovementHeightCache && TryGetCachedMovementHeight(heightProbe, useReferenceHeight, out var cachedHeight))
-        {
-            if (useReferenceHeight &&
-                heightState != null &&
-                heightState.AnchorKind == NpcHeightAnchorKind.Terrain &&
-                ParentWorld?.Template != null)
-            {
-                var terrain = ParentWorld.Template.GetHeight(heightProbe.X, heightProbe.Y);
-                if (cachedHeight < terrain - 0.20f)
-                {
-                    return terrain;
-                }
-            }
-
-            return cachedHeight;
-        }
-
-        float resolvedHeight;
-        if (useReferenceHeight)
-        {
-            // Fast path: terrain-ground NPCs without aggro can use cheap heightmap
-            if (heightState != null && heightState.AnchorKind == NpcHeightAnchorKind.Terrain && !hasAggro)
-            {
-                resolvedHeight = ParentWorld?.Template?.GetHeight(heightProbe.X, heightProbe.Y) ?? heightProbe.Z;
-                heightState.UpdateLastResolved(resolvedHeight);
-            }
-            else
-            {
-                resolvedHeight = NpcHeightResolver.ResolveHeight(Ai, heightProbe, ParentWorld, NpcHeightResolutionContext.MovementStep);
-            }
-        }
-        else
-        {
-            resolvedHeight = (isFlying && hasAggro) ? heightProbe.Z : (ParentWorld?.Template?.GetHeight(heightProbe.X, heightProbe.Y) ?? heightProbe.Z);
-        }
-
-        if (allowMovementHeightCache)
-            UpdateMovementHeightCache(heightProbe, resolvedHeight, useReferenceHeight);
-        return resolvedHeight;
+        return NpcGroundResolver.TryResolve(world, destination, currentZ,
+            Ai?.HeightState.AnchorKind ?? NpcHeightAnchorKind.Unknown, out surface);
     }
 
-    private bool TryGetCachedMovementHeight(Vector3 probe, bool useReferenceHeight, out float height)
+    internal bool UsesGroundSurface => !CanFly && Transform.Parent == null &&
+        !NpcWaterSurfaceOverrides.ShouldUseDirectMovement(this);
+
+    /// <summary>
+    /// ArcheageZones applies the ground-walker wall rule to walks (a roam leg, a formation walk, a walk
+    /// home), not to a chase, a patrol or scripted moves. Combat and patrol keep the static segment guard.
+    /// </summary>
+    internal bool UsesWalkerCollision => UsesGroundSurface &&
+        Ai?.GetCurrentBehavior() is RoamingBehavior or FollowUnitBehavior or ReturnStateBehavior;
+
+    internal void ApplyResolvedMovementHeight(NpcSpawnHeightResolution surface)
     {
-        height = 0f;
-
-        if (!PathfindingConfig.EnableMovementHeightCache ||
-            _movementHeightCache == null ||
-            _movementHeightCache.ExpiresAt <= DateTime.UtcNow)
-        {
-            return false;
-        }
-
-        if (_movementHeightCache.UseReferenceHeight != useReferenceHeight)
-            return false;
-
-        if (Transform.WorldId != _movementHeightCache.WorldId || Transform.ZoneId != _movementHeightCache.ZoneId)
-            return false;
-
-        if (DistanceSquared2D(probe, _movementHeightCache.Origin) > PathfindingConfig.MovementHeightCacheReuseDistance * PathfindingConfig.MovementHeightCacheReuseDistance)
-            return false;
-
-        height = _movementHeightCache.Height;
-        return true;
-    }
-
-    private void UpdateMovementHeightCache(Vector3 probe, float height, bool useReferenceHeight)
-    {
-        if (!PathfindingConfig.EnableMovementHeightCache)
-            return;
-
-        _movementHeightCache = new MovementHeightCacheState
-        {
-            Origin = probe,
-            Height = height,
-            WorldId = Transform.WorldId,
-            ZoneId = Transform.ZoneId,
-            UseReferenceHeight = useReferenceHeight,
-            ExpiresAt = DateTime.UtcNow.AddMilliseconds(Math.Max(25, PathfindingConfig.MovementHeightCacheTtlMs))
-        };
-    }
-
-    private bool TryPreserveInteriorDetourHeight(Vector3 oldPosition, Vector3 detourPosition, float resolvedHeight, out float preservedHeight)
-    {
-        preservedHeight = resolvedHeight;
-
-        if (CanFly || ParentWorld?.Template == null)
-            return false;
-
-        const float ElevatedLayerThreshold = 0.5f;
-        const float TerrainSnapThreshold = 0.75f;
-        const float DetourHeightTolerance = 0.5f;
-
-        var terrainHeight = ParentWorld.Template.GetHeight(detourPosition.X, detourPosition.Y);
-        var detourLooksElevated = detourPosition.Z - terrainHeight > ElevatedLayerThreshold ||
-                                  oldPosition.Z - terrainHeight > ElevatedLayerThreshold;
-        if (!detourLooksElevated)
-        {
-            LogTargetedPathfindingDebug(
-                $"detour preserve skipped: not elevated enough, detourZ={detourPosition.Z:F2}, currentZ={oldPosition.Z:F2}, terrainZ={terrainHeight:F2}");
-            return false;
-        }
-
-        var detourStaysOnCurrentLayer = MathF.Abs(detourPosition.Z - oldPosition.Z) <= MathF.Max(PathfindingConfig.MaxVerticalStepDelta, DetourHeightTolerance);
-        if (!detourStaysOnCurrentLayer)
-        {
-            LogTargetedPathfindingDebug(
-                $"detour preserve skipped: layer mismatch, detourZ={detourPosition.Z:F2}, currentZ={oldPosition.Z:F2}");
-            return false;
-        }
-
-        var resolvedLooksLikeTerrain = resolvedHeight <= terrainHeight + TerrainSnapThreshold;
-        var resolvedAlreadyNearDetour = MathF.Abs(resolvedHeight - detourPosition.Z) <= DetourHeightTolerance;
-        if (!resolvedLooksLikeTerrain || resolvedAlreadyNearDetour)
-        {
-            LogTargetedPathfindingDebug(
-                $"detour preserve skipped: resolvedHeight={resolvedHeight:F2}, detourZ={detourPosition.Z:F2}, terrainZ={terrainHeight:F2}, resolvedLooksLikeTerrain={resolvedLooksLikeTerrain}, resolvedAlreadyNearDetour={resolvedAlreadyNearDetour}");
-            return false;
-        }
-
-        preservedHeight = detourPosition.Z;
-        return true;
-    }
-
-    private bool TryPreserveRaisedShortMoveHeight(Vector3 oldPosition, Vector3 targetPosition, float resolvedHeight, out float preservedHeight)
-    {
-        preservedHeight = resolvedHeight;
-
-        if (CanFly || ParentWorld?.Template == null)
-            return false;
-
-        const float ElevatedLayerThreshold = 0.5f;
-        const float TerrainSnapThreshold = 0.75f;
-        const float HeightTolerance = 0.5f;
-        const float ShortMoveDistance = 2.25f;
-
-        if (DistanceSquared2D(oldPosition, targetPosition) > ShortMoveDistance * ShortMoveDistance)
-            return false;
-
-        var terrainHeight = ParentWorld.Template.GetHeight(targetPosition.X, targetPosition.Y);
-        var looksElevated = targetPosition.Z - terrainHeight > ElevatedLayerThreshold ||
-                            oldPosition.Z - terrainHeight > ElevatedLayerThreshold;
-        if (!looksElevated)
-            return false;
-
-        if (MathF.Abs(targetPosition.Z - oldPosition.Z) > MathF.Max(PathfindingConfig.MaxVerticalStepDelta, HeightTolerance))
-            return false;
-
-        var resolvedLooksLikeTerrain = resolvedHeight <= terrainHeight + TerrainSnapThreshold;
-        var resolvedDroppedBelowTarget = targetPosition.Z - resolvedHeight > HeightTolerance;
-        if (!resolvedLooksLikeTerrain && !resolvedDroppedBelowTarget)
-            return false;
-
-        preservedHeight = targetPosition.Z;
-        return true;
+        if (Ai is { } ai && surface.AnchorKind != NpcHeightAnchorKind.Unknown)
+            NpcHeightResolver.CaptureSurface(ai.HeightState, surface);
     }
 
     private static Vector3 LimitMovementDistance(Vector3 fromPosition, Vector3 targetPosition, float maxDistance)
@@ -1929,7 +1771,7 @@ public partial class Npc
 
     private MoveResult MoveTowards(Vector3 other, float distance, byte actorFlags, float rangeTolerance, float stepSeconds)
     {
-        distance *= Ai?.Owner?.MoveSpeedMul ?? 1f;
+        distance *= MoveSpeedMul;
 
         if (distance < 0.01f)
             return MoveResult.CannotMove;
@@ -1938,10 +1780,19 @@ public partial class Npc
             return MoveResult.CannotMove;
 
         var oldPosition = Transform.Local.ClonePosition();
-        var targetDist = MathUtil.CalculateDistance(Transform.Local.Position, other, true);
+        var grounded = UsesGroundSurface;
+        var requestedMovementTarget = grounded ? new Vector3(other.X, other.Y, oldPosition.Z) : other;
+        var targetDist = grounded
+            ? MathF.Sqrt(DistanceSquared2D(oldPosition, requestedMovementTarget))
+            : MathUtil.CalculateDistance(oldPosition, requestedMovementTarget, true);
 
         if (targetDist <= rangeTolerance)
+        {
+            if (grounded && MathF.Abs(other.Z - oldPosition.Z) > 3f)
+                return MoveResult.Stuck;
+
             return MoveResult.ReachedDestination;
+        }
 
         var perfTimings = ShouldLogPathfindingPerformance()
             ? new PathfindingPerformanceTimings(System.Diagnostics.Stopwatch.GetTimestamp())
@@ -1954,12 +1805,23 @@ public partial class Npc
         var moveType = (UnitMoveType)MoveType.GetType(MoveTypeEnum.Unit);
         var travelDist = Math.Min(targetDist, distance);
 
-        var (newX, newY, newZ) = World.Transform.PositionAndRotation.AddDistanceToFront(travelDist, targetDist, Transform.Local.Position, other);
+        var (newX, newY, newZ) = World.Transform.PositionAndRotation.AddDistanceToFront(travelDist, targetDist, oldPosition, requestedMovementTarget);
         var targetPosition = new Vector3(newX, newY, newZ);
         var doodadResult = PathAdjustmentResult.PathClear;
+        var staticWallBlocked = false;
+        var segmentBlockedAfterAvoidance = false;
 
         MoveResult FinalizeMoveResult(MoveResult result)
         {
+            if (result == MoveResult.Stuck && Logger.IsDebugEnabled && DateTime.UtcNow >= _nextBlockedMovementLog)
+            {
+                _nextBlockedMovementLog = DateTime.UtcNow.AddSeconds(3);
+                Logger.Debug("NPC movement blocked: npc={0}:{1}, from={2}, goal={3}, step={4}, avoidance={5}, obstacles={6}, wall={7}, segment={8}",
+                    ObjId, TemplateId, FormatVector3(oldPosition), FormatVector3(other), FormatVector3(targetPosition), doodadResult, _localObstacleBuffer.Count, staticWallBlocked, segmentBlockedAfterAvoidance);
+                foreach (var obstacle in _localObstacleBuffer)
+                    Logger.Debug("NPC movement obstacle: npc={0}, kind={1}, id={2}, pos={3}, hardRadius={4:F2}, softRadius={5:F2}",
+                        ObjId, obstacle.Kind, obstacle.SourceId, FormatVector3(obstacle.Position), obstacle.HardRadius, obstacle.SoftRadius);
+            }
             if (ShouldLogTargetedPathfindingDebug())
             {
                 LogTargetedPathfindingDebug(
@@ -2032,27 +1894,45 @@ public partial class Npc
                 break;
         }
 
+        if (UsesWalkerCollision && ParentWorld != null)
+        {
+            var collision = ParentWorld.GeometryAt(oldPosition.X, oldPosition.Y);
+            var radius = NpcWalkerCollision.Radius(ModelSize);
+            if (!ReferenceEquals(collision, AAEmu.Geometry.StaticCollision.Empty) &&
+                !_walkerCollisionProbe.Clear(collision, oldPosition, targetPosition, radius))
+            {
+                var clipped = NpcWalkerCollision.Clip(collision, oldPosition, targetPosition,
+                    radius, out staticWallBlocked);
+                if (staticWallBlocked)
+                {
+                    targetPosition = clipped;
+                    newX = clipped.X;
+                    newY = clipped.Y;
+                    LogTargetedPathfindingDebug(
+                        $"static wall clipped grounded step: from={FormatVector3(oldPosition)}, wanted={FormatVector3(other)}, allowed={FormatVector3(clipped)}");
+                }
+            }
+        }
+
         var postAvoidanceSegmentCheckStartTicks = perfTimings != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
         var postSegStart = warnEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
         var shouldCheckPostAvoidanceSegment = doodadResult != PathAdjustmentResult.Adjusted;
-        var segmentBlockedAfterAvoidance = shouldCheckPostAvoidanceSegment && !IsMovementSegmentWalkable(oldPosition, targetPosition);
+        segmentBlockedAfterAvoidance = shouldCheckPostAvoidanceSegment && !IsMovementSegmentWalkable(oldPosition, targetPosition);
         if (perfTimings != null && postAvoidanceSegmentCheckStartTicks != 0)
             perfTimings.PostAvoidanceSegmentCheckTicks += System.Diagnostics.Stopwatch.GetTimestamp() - postAvoidanceSegmentCheckStartTicks;
         if (warnEnabled) postSegTicks = System.Diagnostics.Stopwatch.GetTimestamp() - postSegStart;
 
         var worldMeshFallbackStartTicks = perfTimings != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
         var worldMeshStart = warnEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
-        var usedWorldMeshDetour = false;
         var now = DateTime.UtcNow;
         if (segmentBlockedAfterAvoidance &&
             now - _lastWorldMeshAttempt >= WorldMeshAttemptCooldown &&
-            TryAdjustMovementAroundWorldMesh(oldPosition, other, out var meshAdjusted))
+            TryAdjustMovementAroundWorldMesh(oldPosition, requestedMovementTarget, out var meshAdjusted))
         {
             _lastWorldMeshAttempt = now;
             targetPosition = meshAdjusted;
             newX = targetPosition.X;
             newY = targetPosition.Y;
-            usedWorldMeshDetour = true;
             LogTargetedPathfindingDebug(
                 $"world-mesh detour selected from full target: requested={FormatVector3(other)}, detour={FormatVector3(meshAdjusted)}");
         }
@@ -2068,6 +1948,18 @@ public partial class Npc
         if (warnEnabled) worldMeshTicks = System.Diagnostics.Stopwatch.GetTimestamp() - worldMeshStart;
 
         targetPosition = LimitMovementDistance(oldPosition, targetPosition, travelDist);
+        // A geodata detour can replace the already-clipped step. Validate the actual
+        // final segment too, so a detour cannot bypass static brush collision.
+        if (UsesWalkerCollision && ParentWorld != null)
+        {
+            var collision = ParentWorld.GeometryAt(oldPosition.X, oldPosition.Y);
+            if (!ReferenceEquals(collision, AAEmu.Geometry.StaticCollision.Empty))
+            {
+                targetPosition = NpcWalkerCollision.Clip(collision, oldPosition, targetPosition,
+                    NpcWalkerCollision.Radius(ModelSize), out var finalWallBlocked);
+                staticWallBlocked |= finalWallBlocked;
+            }
+        }
         newX = targetPosition.X;
         newY = targetPosition.Y;
 
@@ -2084,46 +1976,29 @@ public partial class Npc
         var heightProbe = new Vector3(newX, newY, targetPosition.Z);
         var heightProbeStartTicks = perfTimings != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
         var heightStart = warnEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
-        var worldZ = ResolveMovementHeight(heightProbe);
-        if (usedWorldMeshDetour && TryPreserveInteriorDetourHeight(oldPosition, targetPosition, worldZ, out var preservedDetourHeight))
+        if (!TryResolveMovementSurface(heightProbe, oldPosition.Z, out var surface))
         {
-            LogTargetedPathfindingDebug(
-                $"preserving interior detour height: detourZ={targetPosition.Z:F2}, resolvedZ={worldZ:F2}, preservedZ={preservedDetourHeight:F2}, terrainZ={ParentWorld.Template.GetHeight(targetPosition.X, targetPosition.Y):F2}");
-            worldZ = preservedDetourHeight;
-        }
-        else if (TryPreserveRaisedShortMoveHeight(oldPosition, targetPosition, worldZ, out var preservedRaisedHeight))
-        {
-            LogTargetedPathfindingDebug(
-                $"preserving raised short-move height: targetZ={targetPosition.Z:F2}, resolvedZ={worldZ:F2}, preservedZ={preservedRaisedHeight:F2}, terrainZ={ParentWorld.Template.GetHeight(targetPosition.X, targetPosition.Y):F2}");
-            worldZ = preservedRaisedHeight;
-        }
-        if (perfTimings != null && heightProbeStartTicks != 0)
-            perfTimings.HeightProbeTicks += System.Diagnostics.Stopwatch.GetTimestamp() - heightProbeStartTicks;
-        if (warnEnabled) heightTicks = System.Diagnostics.Stopwatch.GetTimestamp() - heightStart;
-
-        if (!CanFly &&
-            !isWaterMovementNpc &&
-            Ai?.HeightState is { IsInitialized: true, AnchorKind: NpcHeightAnchorKind.Terrain } &&
-            ParentWorld != null)
-        {
-            var dzUp = worldZ - oldPosition.Z;
-            if (dzUp > PathfindingConfig.MaxVerticalStepDelta)
-            {
-                var currentTerrain = ParentWorld.Template?.GetHeight(oldPosition.X, oldPosition.Y) ?? 0f;
-                if (currentTerrain > 0f && oldPosition.Z < currentTerrain - 0.10f)
-                {
-                    worldZ = oldPosition.Z + PathfindingConfig.MaxVerticalStepDelta;
-                }
-            }
-        }
-
-        if (!CanFly && !isWaterMovementNpc && MathF.Abs(worldZ - oldPosition.Z) > PathfindingConfig.MaxVerticalStepDelta)
-        {
-            LogPathfindingDebug(
-                $"NPC {ObjId}: Blocking unsafe vertical step from Z={oldPosition.Z:F2} to Z={worldZ:F2} at <{newX:F3}, {newY:F3}>");
+            LogPathfindingDebug($"NPC {ObjId}: No reachable surface at {FormatVector3(heightProbe)} from Z={oldPosition.Z:F2}");
             StopMovement();
             return FinalizeMoveResult(MoveResult.Stuck);
         }
+
+        var worldZ = surface.Height;
+        if (grounded && MathF.Abs(worldZ - oldPosition.Z) > 0.5f && Logger.IsDebugEnabled)
+            Logger.Debug("NPC {0}:{1} ground step from {2} to <{3:F2}, {4:F2}, {5:F2}>, surface={6}",
+                ObjId, TemplateId, FormatVector3(oldPosition), newX, newY, worldZ, surface.AnchorKind);
+        // Only climbs are clamped; descents resolve to the floor below as native's falling does.
+        if (grounded && worldZ - oldPosition.Z > PathfindingConfig.MaxVerticalStepDelta)
+        {
+            LogPathfindingDebug(
+                $"NPC {ObjId}: Blocking unsafe surface climb from Z={oldPosition.Z:F2} to Z={worldZ:F2} at <{newX:F3}, {newY:F3}>");
+            StopMovement();
+            return FinalizeMoveResult(MoveResult.Stuck);
+        }
+
+        if (perfTimings != null && heightProbeStartTicks != 0)
+            perfTimings.HeightProbeTicks += System.Diagnostics.Stopwatch.GetTimestamp() - heightProbeStartTicks;
+        if (warnEnabled) heightTicks = System.Diagnostics.Stopwatch.GetTimestamp() - heightStart;
 
         var moveApplyStartTicks = perfTimings != null ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
         var applyStart = warnEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
@@ -2146,6 +2021,7 @@ public partial class Npc
         }
 
         Transform.Local.SetPosition(newX, newY, worldZ);
+        ApplyResolvedMovementHeight(surface);
         Transform.Local.SetRotationDegree(0f, 0f, (float)angle - 90);
         var (rx, ry, rz) = Transform.Local.ToRollPitchYawSBytesMovement();
 
@@ -2171,8 +2047,32 @@ public partial class Npc
             perfTimings.MoveApplyTicks += System.Diagnostics.Stopwatch.GetTimestamp() - moveApplyStartTicks;
         if (warnEnabled) applyTicks = System.Diagnostics.Stopwatch.GetTimestamp() - applyStart;
 
-        if (Vector3.Distance(Transform.Local.Position, other) <= rangeTolerance)
-            return FinalizeMoveResult(MoveResult.ReachedDestination);
+        var finalDistanceSquared = grounded
+            ? DistanceSquared2D(Transform.Local.Position, other)
+            : Vector3.DistanceSquared(Transform.Local.Position, other);
+        if (staticWallBlocked)
+        {
+            var flatProgress = MathF.Sqrt(DistanceSquared2D(oldPosition, Transform.Local.Position));
+            if (stepSeconds > 0f && flatProgress / stepSeconds < 0.15f)
+            {
+                if (_walkerBlockedSince == DateTime.MinValue)
+                    _walkerBlockedSince = now;
+                else if (now - _walkerBlockedSince >= TimeSpan.FromMilliseconds(1200))
+                {
+                    LogPathfindingDebug($"NPC {ObjId}: grounded walker made no progress against static geometry for 1.2s");
+                    StopMovement();
+                    return FinalizeMoveResult(MoveResult.Stuck);
+                }
+            }
+            else
+            {
+                _walkerBlockedSince = DateTime.MinValue;
+            }
+        }
+        else
+        {
+            _walkerBlockedSince = DateTime.MinValue;
+        }
 
         if (!moved ||
             doodadResult is PathAdjustmentResult.Stopped
@@ -2180,6 +2080,10 @@ public partial class Npc
         {
             return FinalizeMoveResult(MoveResult.Stuck);
         }
+
+        if (finalDistanceSquared <= rangeTolerance * rangeTolerance &&
+            (!grounded || MathF.Abs(other.Z - Transform.Local.Position.Z) <= 3f))
+            return FinalizeMoveResult(MoveResult.ReachedDestination);
 
         return FinalizeMoveResult(MoveResult.Moving);
     }
@@ -2200,7 +2104,7 @@ public partial class Npc
         end.Z = GetFastGeoValidationHeight(toPosition);
 
         if (!geoData.LinePassesThroughForbiddenArea(
-                start,
+                ParentWorld, start,
                 end,
                 [],
                 false,
@@ -2215,7 +2119,7 @@ public partial class Npc
         var stepDistance = Math.Max(Vector3.Distance(fromPosition, toPosition), PathfindingConfig.MinWaypointDistance);
         if (obstacleShape != null &&
             geoData.TryFindLocalDetourWaypoint(
-                start,
+                ParentWorld, start,
                 end,
                 intersectionPoint,
                 obstacleShape,
@@ -2317,7 +2221,9 @@ public partial class Npc
         {
             var candidateDir = RotateDirection(desiredDir, angle);
             var candidate = fromPosition + candidateDir * stepDistance;
-            candidate.Z = ResolveMovementHeight(candidate with { Z = fromPosition.Z });
+            if (!TryResolveMovementSurface(candidate, fromPosition.Z, out var surface))
+                continue;
+            candidate.Z = surface.Height;
 
             if (!IsMovementPointWalkable(candidate))
                 continue;
@@ -2359,8 +2265,13 @@ public partial class Npc
         {
             var mid = (low + high) * 0.5f;
             var candidate = Vector3.Lerp(fromPosition, toPosition, mid);
-            candidate.Z = ResolveMovementHeight(candidate with { Z = fromPosition.Z });
+            if (!TryResolveMovementSurface(candidate, fromPosition.Z, out var surface))
+            {
+                high = mid;
+                continue;
+            }
 
+            candidate.Z = surface.Height;
             if (IsMovementPointWalkable(candidate) && IsMovementSegmentWalkable(fromPosition, candidate))
             {
                 best = candidate;

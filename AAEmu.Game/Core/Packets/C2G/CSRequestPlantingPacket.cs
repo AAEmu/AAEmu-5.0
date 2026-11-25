@@ -1,33 +1,38 @@
-﻿using AAEmu.Commons.Network;
-using AAEmu.Game.Core.Managers.UnitManagers;
+using AAEmu.Commons.Network;
 using AAEmu.Game.Core.Managers.World;
 using AAEmu.Game.Core.Network.Game;
+using AAEmu.Game.Core.Packets.G2C;
+using AAEmu.Game.Models.Game.Skills;
+using AAEmu.Game.Models.Game.Skills.Effects;
+using AAEmu.Game.Models.Game.Skills.Static;
 
-namespace AAEmu.Game.Core.Packets.C2G
+namespace AAEmu.Game.Core.Packets.C2G;
+
+public class CSRequestPlantingPacket() : GamePacket(CSOffsets.CSRequestPlantingPacket, 5)
 {
-    public class CSRequestPlantingPacket : GamePacket
+    public override void Read(PacketStream stream)
     {
-        public CSRequestPlantingPacket() : base(CSOffsets.CSRequestPlantingPacket, 5)
+        var objId = stream.ReadBc();
+        var selection = stream.ReadInt32();
+        var player = Connection.ActiveChar;
+        var doodad = WorldManager.Instance.GetDoodad(objId);
+        if (player == null || doodad == null)
+            return;
+
+        var result = doodad.ResolveItemChangeSkill(player, selection, out var template);
+        if (result != SkillResult.Success)
         {
+            player.SendErrorMessage(DoodadItemChangeEffect.GetInteractionError(result));
+            return;
         }
 
-        public override void Read(PacketStream stream)
-        {
-            Logger.Debug("Entering in CSRequestPlantingPacket...");
-
-            var objId = stream.ReadBc();
-            var idx = stream.ReadInt32();
-
-            var caster = Connection.ActiveChar;
-            var doodad = WorldManager.Instance.GetDoodad(objId);
-
-            var phaseFuncs = DoodadManager.Instance.GetPhaseFunc(doodad.FuncGroupId);
-            if (phaseFuncs.Count == 0)
-                return; // No phase functions for FuncGroupId
-
-            doodad.DoPhaseFunc(caster, phaseFuncs[idx]);
-
-            Logger.Debug($"CSRequestPlantingPacket, caster Name {caster.Name}, doodad objId: {objId}, idx: {idx}");
-        }
+        var caster = new SkillCasterUnit(player.ObjId);
+        var target = new SkillCastDoodadTarget { ObjId = objId, Type = SkillCastTargetType.Doodad };
+        var skillObject = new SkillObject();
+        var skill = new Skill(template);
+        result = skill.Use(player, caster, target, skillObject, false, out var errorValue);
+        if (result != SkillResult.Success)
+            player.SendPacket(new SCSkillStartedPacket(template.Id, 0, caster, target, skill, skillObject)
+                .SetSkillResult(result).SetResultUInt(errorValue));
     }
 }

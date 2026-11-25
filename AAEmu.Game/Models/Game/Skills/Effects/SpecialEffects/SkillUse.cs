@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 
 using AAEmu.Commons.Utils;
 using AAEmu.Game.Core.Managers;
@@ -30,18 +30,12 @@ public class SkillUse : SpecialEffectAction
         // TODO ...
         if (caster is Character) { Logger.Debug("Special effects: SkillUse skillId {0}, delay {1}, value3 {2}, value4 {3}", skillId, delay, chance, value4); }
 
-        if (Rand.Next(0, 100) > chance && chance != 0)
-        {
-            ((Unit)caster).ConditionChance = false;
-            return;
-        }
-        else
-        {
-            ((Unit)caster).ConditionChance = true;
-        }
-
-        //target = ((Unit)caster).CurrentTarget;
-        var useSkill = new Skill(SkillManager.Instance.GetSkillTemplate((uint)skillId));
+        if (caster is not Unit unit || skillId <= 0) return;
+        unit.ConditionChance = chance <= 0 || chance >= 100 || Rand.Next(0, 100) < chance;
+        if (!unit.ConditionChance) return;
+        var template = SkillManager.Instance.GetSkillTemplate((uint)skillId);
+        if (template == null) return;
+        var useSkill = new Skill(template) { FromItemProc = skill?.FromItemProc == true };
         targetObj = CreateTargetForTriggeredSkill(caster, target, useSkill.Template);
         Logger.Trace($"SkillUse trigger: parentSkill={skill?.Id ?? 0}, triggeredSkill={skillId}, caster={caster?.ObjId ?? 0}, casterObjType={casterObj?.Type}, casterObj={casterObj?.ObjId ?? 0}, sourceTarget={target?.ObjId ?? 0}, triggeredTarget={DescribeTarget(targetObj)}, sourceMount={useSkill.Template?.SourceMount ?? false}, targetOffsetDistance={useSkill.Template?.TargetOffsetDistance ?? 0}");
         caster.Buffs.TriggerRemoveOn(Buffs.BuffRemoveOn.UseSkill);//Not sure if it belongs here.

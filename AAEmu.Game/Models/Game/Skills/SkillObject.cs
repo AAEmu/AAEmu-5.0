@@ -1,4 +1,4 @@
-﻿using AAEmu.Commons.Network;
+using AAEmu.Commons.Network;
 using AAEmu.Commons.Utils;
 
 namespace AAEmu.Game.Models.Game.Skills;
@@ -24,7 +24,7 @@ public enum SkillObjectType
     Unk15 = 15,
     Unk16 = 16,
     Unk17 = 17,
-    Unk18 = 18,
+    Unk18 = 18, // Special ability selected for Learn Transformation (Int32).
     Unk19 = 19,
     // added in 5+
     Unk20 = 20,

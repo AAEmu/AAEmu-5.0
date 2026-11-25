@@ -12,6 +12,8 @@ public class Configurations : PacketMarshaler
 
 public class WorldConfig
 {
+    public bool ClientNpcSpawnEnabled { get; set; } = true;
+    public BotNavigationConfig Navigation { get; set; } = new();
     public enum WindModelType
     {
         /// <summary>Retail-like: wind only along N↔S axis. 15 angle bonus for wind in the direction of the ship.</summary>

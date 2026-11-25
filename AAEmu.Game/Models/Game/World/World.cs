@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Numerics;
@@ -8,7 +8,8 @@ using AAEmu.Game.Models.Game.Units;
 using AAEmu.Game.Models.Game.World.Transform;
 using AAEmu.Game.Models.Game.World.Xml;
 using AAEmu.Game.Models.Game.World.Zones;
-using AAEmu.Game.Utils;
+using AAEmu.Game.Physics.Static;
+using AAEmu.Geometry;
 using NLog;
 
 namespace AAEmu.Game.Models.Game.World;
@@ -29,6 +30,9 @@ public class World
     /// Reference to the WorldTemplate this instance was created from (nikes: WorldInstance.Template)
     /// </summary>
     public WorldTemplate Template { get; set; }
+    public StaticGeometryManager StaticGeometry => Template?.StaticGeometry;
+    public StaticCollision GeometryAt(float x, float y) => Template?.GeometryAt(x, y) ?? StaticCollision.Empty;
+
     public WorldSpawnPosition SpawnPosition { get; set; } = new();
     public Region[,] Regions { get; set; } // TODO ... world - okay, instance - ....
     public virtual ushort[,] HeightMaps { get; set; }
@@ -43,6 +47,7 @@ public class World
     public ShipStaticBarrierZones ShipStaticBarriers { get; set; }
     public object ShipStaticBarriersMutationLock { get; } = new();
     public HashSet<(int, int)> ShipBarrierBaiIngestedCells { get; } = new();
+    internal HashSet<uint> ShipBarrierBaiIngestedZones { get; } = [];
     public int ShipBarrierBaiNameSerial { get; set; }
 
     public World()
@@ -71,9 +76,9 @@ public class World
             if (ShipStaticBarriers is null)
                 return;
             ShipStaticBarriers.Barriers.Clear();
-            ShipStaticBarriers.SpatialGridBuiltForBarrierCount = -1;
-            ShipStaticBarriers.SpatialGrid = null;
+            ShipStaticBarriers.InvalidateCollision();
             ShipBarrierBaiIngestedCells.Clear();
+            ShipBarrierBaiIngestedZones.Clear();
             ShipBarrierBaiNameSerial = 0;
         }
     }
@@ -96,59 +101,20 @@ public class World
 
     #region Static geometry collision
 
-    private readonly ConcurrentDictionary<((int X, int Y, int Z) Start, (int X, int Y, int Z) End, int Tol), (bool Blocked, DateTime Expiry)> _segmentBlockCache = new();
-    private static readonly TimeSpan SegmentBlockCacheTtl = TimeSpan.FromMilliseconds(500);
-
-    private static (int X, int Y, int Z) QuantizeKey(Vector3 v)
-        => ((int)MathF.Round(v.X * 4), (int)MathF.Round(v.Y * 4), (int)MathF.Round(v.Z * 2));
-
-    /// <summary>
-    /// Checks whether a horizontal movement segment is blocked by static world geometry (brush/voxel objects).
-    /// Uses the <see cref="AAEmu.Game.Physics.WorldStaticGeometryIndex"/> in this world's physics manager.
-    /// Results are cached for <see cref="SegmentBlockCacheTtl"/> to avoid redundant raycasts per NPC tick.
-    /// </summary>
-    /// <param name="start">Segment start position in world space.</param>
-    /// <param name="end">Segment end position in world space.</param>
-    /// <param name="verticalTolerance">Height tolerance for wall detection.</param>
-    /// <param name="hitTarget">Always null in this implementation (no Jitter body tracking).</param>
-    /// <returns>True if static geometry blocks the segment.</returns>
     public bool IsStaticCollisionSegmentBlocked(Vector3 start, Vector3 end, float verticalTolerance, out object hitTarget)
     {
         hitTarget = null;
-
-        if (Physics?.StaticGeometryIndex == null)
-            return false;
-
-        var cacheKey = (QuantizeKey(start), QuantizeKey(end), (int)MathF.Round(verticalTolerance * 10));
-        if (_segmentBlockCache.TryGetValue(cacheKey, out var cached))
-        {
-            if (DateTime.UtcNow < cached.Expiry)
-                return cached.Blocked;
-            _segmentBlockCache.TryRemove(cacheKey, out _);
-        }
-
-        if (Physics.StaticGeometryIndex.IsSegmentWallBlocked(start, end, verticalTolerance))
-        {
-            _segmentBlockCache[cacheKey] = (true, DateTime.UtcNow + SegmentBlockCacheTtl);
-            return true;
-        }
-
-        _segmentBlockCache[cacheKey] = (false, DateTime.UtcNow + SegmentBlockCacheTtl);
-        return false;
+        return Physics?.StaticGeometryIndex?.IsSegmentWallBlocked(start, end, verticalTolerance) == true;
     }
 
     #endregion
 
-    #region Water reload stubs
-
-    /// <summary>Clears ingested zones and rebuilds them from cells already loaded. Stub until full nikes water pipeline is ported.</summary>
     public void ReloadWaterFromLoadedCells()
     {
-        // TODO: port full implementation from nikes WorldInstance.ReloadWaterFromLoadedCells
-        Logger.Info($"ReloadWaterFromLoadedCells called on world {Id} — stub (no-op).");
+        if (Template != null)
+            StaticGeometry.Invalidate(Template.Id);
     }
 
-    #endregion
 
     /// <summary>Convenience: look up any GameObject by ObjId via WorldManager.</summary>
     public GameObject GetGameObject(uint objId) => WorldManager.Instance.GetGameObject(objId);
@@ -166,63 +132,42 @@ public class World
 
     public bool IsWater(Vector3 position) => IsWater(position, out _);
 
+    public float GetWaterSurface(Vector3 point, out Vector3 flowDirection)
+    {
+        flowDirection = Vector3.Zero;
+        var legacy = Water?.GetWaterSurface(point, out flowDirection) ?? OceanLevel;
+        if (!GeometryAt(point.X, point.Y).Water.TrySurface(point.X, point.Y, point.Z, out var surface))
+            return legacy;
+        if (Water != null && legacy != Water.OceanLevel)
+            return legacy;
+        return surface;
+    }
+
     public bool IsWater(Vector3 point, out Vector3 flowDirection)
     {
-        if (Water != null)
-            return Water.IsWater(point, out flowDirection);
+        if (Water != null && Water.IsWater(point, out flowDirection))
+            return true;
 
         flowDirection = Vector3.Zero;
 
-        if (point.Z <= OceanLevel)
-            return true;
-
-        // TODO: Check shapes
-        return false;
+        return GeometryAt(point.X, point.Y).Water.TrySurface(point.X, point.Y, point.Z, out _) || (Water == null && point.Z <= OceanLevel);
     }
 
     public float GetRawHeightMapHeight(int x, int y)
     {
-        // This is the old GetHeight()
-        if (HeightMaps == null)
+        var map = HeightMaps;
+        if (map == null || x < 0 || y < 0 || x / 2 >= map.GetLength(0) || y / 2 >= map.GetLength(1) || !(HeightMaxCoefficient > 0))
             return 0f;
-        var sx = x / 2;
-        var sy = y / 2;
-        return (float)(HeightMaps[sx, sy] / HeightMaxCoefficient);
+        return (float)(map[x / 2, y / 2] / HeightMaxCoefficient);
     }
 
-    public static float Lerp(float s, float e, float t)
-    {
-        return s + (e - s) * t;
-    }
+    public static float Lerp(float s, float e, float t) => s + (e - s) * t;
 
-    private static float Blerp(float cX0Y0, float cX1Y0, float cX0Y1, float cX1Y1, float tx, float ty)
-    {
-        return Lerp(Lerp(cX0Y0, cX1Y0, tx), Lerp(cX0Y1, cX1Y1, tx), ty);
-    }
+    public float GetHeight(float x, float y) =>
+        WorldTemplate.TrySampleHeight(HeightMaps, null, HeightMaxCoefficient, x, y, out var height) ? height : 0f;
 
-    private static System.Drawing.Rectangle FindNearestSignificantPoints(int x, int y)
-    {
-        return new System.Drawing.Rectangle(x - (x % 2), y - (y % 2), 2, 2);
-    }
-
-    public float GetHeight(float x, float y)
-    {
-        // return GetRawHeightMapHeight((int)x, (int)y); // <-- the old way we used to do things
-
-        // Get bordering points
-        var border = FindNearestSignificantPoints((int)Math.Floor(x), (int)Math.Floor(y));
-
-        // Get heights for these points
-        var heightTL = GetRawHeightMapHeight(border.Left, border.Top);
-        var heightTR = GetRawHeightMapHeight(border.Right, border.Top);
-        var heightBL = GetRawHeightMapHeight(border.Left, border.Bottom);
-        var heightBR = GetRawHeightMapHeight(border.Right, border.Bottom);
-        var offX = (x - border.Left) / 2;
-        var offY = (y - border.Top) / 2;
-        var height = Blerp(heightTL, heightTR, heightBL, heightBR, offX, offY); // bilinear interpolation
-
-        return height;
-    }
+    internal bool TryGetTerrainHeight(float x, float y, out float height) =>
+        WorldTemplate.TrySampleHeight(HeightMaps, Template?.TerrainCells, HeightMaxCoefficient, x, y, out height);
 
     /// <summary>
     /// Gets height at the given position, consulting the static geometry index first (multi-hit),
@@ -231,31 +176,9 @@ public class World
     /// </summary>
     public float GetHeight(float x, float y, float referenceZ)
     {
-        if (Physics?.StaticGeometryIndex != null)
-        {
-            const float ProbeOffset = 2f;
-            var probeZ = referenceZ + ProbeOffset;
-            var hits = new System.Collections.Generic.List<float>(8);
-            if (Physics.StaticGeometryIndex.TryCollectRaycastDownHits(x, y, probeZ, hits) && hits.Count > 0)
-            {
-                // Pick the hit that is at or below the reference Z and closest to it from above.
-                var best = 0f;
-                var bestDelta = float.PositiveInfinity;
-                foreach (var h in hits)
-                {
-                    if (h <= 0f) continue;
-                    var delta = referenceZ - h;
-                    if (delta >= 0f && delta < bestDelta)
-                    {
-                        best = h;
-                        bestDelta = delta;
-                    }
-                }
-                if (best > 0f)
-                    return best;
-            }
-        }
-
+        var index = Physics?.StaticGeometryIndex;
+        if (index != null && index.TryRaycastDown(x, y, referenceZ, out var height))
+            return height;
         return GetHeight(x, y);
     }
 

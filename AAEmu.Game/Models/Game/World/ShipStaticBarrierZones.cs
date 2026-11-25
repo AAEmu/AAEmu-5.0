@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Numerics;
 
-using AAEmu.Game.Physics;
+using AAEmu.Geometry;
 
 namespace AAEmu.Game.Models.Game.World;
 
@@ -13,14 +13,58 @@ public sealed class ShipStaticBarrierZones
 {
     public List<ShipStaticBarrier> Barriers { get; } = [];
 
-    /// <summary>Rebuilt when <see cref="Barriers"/>.Count changes; used only by <see cref="ShipStaticBarrierInteraction"/>.</summary>
-    internal ShipStaticBarrierSpatialGrid SpatialGrid;
+    private static readonly CollisionMesh SegmentBox = CollisionMesh.Build(
+        [new(0,-1,0), new(1,-1,0), new(1,1,0), new(0,1,0),
+         new(0,-1,1), new(1,-1,1), new(1,1,1), new(0,1,1)],
+        [0,2,1, 0,3,2, 4,5,6, 4,6,7, 0,1,5, 0,5,4, 1,2,6, 1,6,5, 2,3,7, 2,7,6, 3,0,4, 3,4,7]);
 
-    internal int SpatialGridBuiltForBarrierCount = -1;
+    private readonly Dictionary<uint, StaticCollision> _zoneGeometry = [];
+    private int _indexedCount = -1;
+
+    internal void InvalidateCollision()
+    {
+        _zoneGeometry.Clear();
+        _indexedCount = -1;
+    }
+
+    // The world holds ShipStaticBarriersMutationLock for both queries and BAI ingestion.
+    internal StaticCollision GetCollision(uint zoneKey)
+    {
+        if (_indexedCount != Barriers.Count)
+        {
+            _zoneGeometry.Clear();
+            _indexedCount = Barriers.Count;
+        }
+        if (_zoneGeometry.TryGetValue(zoneKey, out var geometry))
+            return geometry;
+
+        var instances = new List<(CollisionMesh, Matrix4x4)>();
+        foreach (var barrier in Barriers)
+        {
+            if (!barrier.Enabled || (barrier.ZoneKey != 0 && barrier.ZoneKey != zoneKey))
+                continue;
+            foreach (var (x0, y0, x1, y1) in barrier.Segments)
+            {
+                var dx = x1 - x0;
+                var dy = y1 - y0;
+                var length = MathF.Sqrt(dx * dx + dy * dy);
+                var height = barrier.ZMax - barrier.ZMin;
+                if (length <= 0.001f || height <= 0f)
+                    continue;
+                var pose = Matrix4x4.CreateScale(length, barrier.HalfThicknessMeters, height)
+                    * Matrix4x4.CreateRotationZ(MathF.Atan2(dy, dx))
+                    * Matrix4x4.CreateTranslation(x0, y0, barrier.ZMin);
+                instances.Add((SegmentBox, pose));
+            }
+        }
+        geometry = instances.Count == 0 ? StaticCollision.Empty : StaticCollision.FromInstances(instances);
+        _zoneGeometry.Add(zoneKey, geometry);
+        return geometry;
+    }
 }
 
 /// <summary>
-/// One polyline barrier: consecutive vertices form wall segments in the world XY plane (game X / game Y → Jitter X / Z).
+/// One polyline barrier: consecutive vertices form wall segments in the world XY plane.
 /// </summary>
 public sealed class ShipStaticBarrier
 {
@@ -31,7 +75,7 @@ public sealed class ShipStaticBarrier
     public float HalfThicknessMeters { get; private init; }
     public bool Enabled { get; private init; } = true;
 
-    /// <summary>Segment endpoints in world X/Y (Jitter X / Jitter Z).</summary>
+    /// <summary>Segment endpoints in world X/Y.</summary>
     internal IReadOnlyList<(float x0, float y0, float x1, float y1)> Segments { get; private init; }
 
     internal float AabbMinX { get; private init; }

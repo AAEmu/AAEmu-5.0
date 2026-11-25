@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -246,8 +246,25 @@ public class CSStartSkillPacket : GamePacket
         }
     }
 
+    internal static bool HasRacialSkillAccess(Character player, SkillTemplate template)
+    {
+        if (!CharacterAbilities.IsSpecial(template.AbilityId))
+            return true;
+        return player?.Abilities is { } abilities &&
+            (template.CharRaceId == 0 || template.CharRaceId == (int)player.Race) &&
+            abilities.GetLearnedSpecialAbilityLevel(template.AbilityId) >= Math.Max(1, (int)template.AbilityLevel);
+    }
+
     private static SkillExecutionResult ExecuteSkill(Character player, SkillStartRequest request, SkillTemplate skillTemplate, BaseUnit effectiveCaster)
     {
+        if (!HasRacialSkillAccess(player, skillTemplate))
+            return SkillExecutionResult.Error(SkillResult.InvalidSkill);
+
+        // Successors are granted by the character's saved selection, even when another
+        // learned skill shares their tree or level.
+        if (SkillManager.Instance.GetHeirSkillDetail(request.SkillId) != null && !player.Skills.Skills.ContainsKey(request.SkillId))
+            return SkillExecutionResult.Error(SkillResult.InvalidSkill);
+
         return ResolveExecutionMode(player, request, skillTemplate) switch
         {
             SkillExecutionMode.Mounted => HandleMountedSkill(player, request, skillTemplate, effectiveCaster),
@@ -360,8 +377,14 @@ public class CSStartSkillPacket : GamePacket
 
     private static uint ResolveMountAttachedSkill(uint skillId, AttachPointKind attachPoint, BaseUnit caster)
     {
+        var mountSkills = caster switch
+        {
+            Slave slave => SlaveManager.Instance.GetSlaveMountSkillList(slave.TemplateId),
+            Mate mate => MateManager.Instance.GetMateSkills(mate.TemplateId),
+            _ => null
+        };
         return caster is Mate or Slave
-            ? MateManager.Instance.GetMountAttachedSkills(skillId, attachPoint)
+            ? MateManager.Instance.GetMountAttachedSkills(skillId, attachPoint, mountSkills)
             : 0;
     }
 

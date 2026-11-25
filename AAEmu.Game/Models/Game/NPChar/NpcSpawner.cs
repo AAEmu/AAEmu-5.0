@@ -18,6 +18,7 @@ using AAEmu.Game.Models.Game.Skills.Effects;
 using AAEmu.Game.Models.Game.Units;
 using AAEmu.Game.Models.Game.World;
 using AAEmu.Game.Models.Tasks.World;
+using AAEmu.Game.Services;
 using AAEmu.Game.Utils;
 
 using Newtonsoft.Json;
@@ -61,6 +62,29 @@ namespace AAEmu.Game.Models.Game.NPChar
         public List<uint> NpcSpawnerIds { get; set; } = [];
 
         public NpcSpawnerTemplate Template { get; set; }
+
+        internal ClientNpcPlacement ClientPlacement { get; init; }
+        internal ZoneNpcPopulation Population { get; init; }
+        internal NpcSpawnerNpc ClientMember { get; init; }
+        private int _released;
+        internal bool ClientSlotReleased => Volatile.Read(ref _released) != 0;
+
+        internal Npc SpawnClientMember()
+        {
+            var spawned = ClientMember.Spawn(this);
+            if (spawned is not { Count: > 0 })
+                return null;
+            var npc = spawned[0];
+            AddNpcToSpawned(SpawnerId, npc);
+            RaiseNpcSpawned(npc);
+            return npc;
+        }
+
+        internal void ReleaseClientSlot()
+        {
+            if (Population != null && Interlocked.Exchange(ref _released, 1) == 0)
+                Population.Release(ClientPlacement, Environment.TickCount64, Math.Max(0L, RespawnTime) * 1000L, true);
+        }
 
         private List<NpcSpawnerNpc> SpawnableNpcs { get; set; } = [];
 
@@ -284,7 +308,15 @@ namespace AAEmu.Game.Models.Game.NPChar
                         foreach (var npc in spawned)
                         {
                             // Корректируем позицию для избежания коллизий
-                            npc.Transform.Local.Position = AdjustSpawnPosition(npc);
+                            var spawnPosition = AdjustSpawnPosition(npc);
+                            if (npc.UsesGroundSurface && npc.Ai?.HeightState.PendingSpawnPosition == null &&
+                                npc.TryResolveMovementSurface(spawnPosition, npc.Transform.Local.Position.Z, out var surface))
+                            {
+                                spawnPosition.Z = surface.Height;
+                                npc.ApplyResolvedMovementHeight(surface);
+                            }
+
+                            npc.Transform.Local.Position = spawnPosition;
                             AddNpcToSpawned(npc.Spawner.SpawnerId, npc);
                             RaiseNpcSpawned(npc); // Вызываем событие спавна
                         }
@@ -331,6 +363,8 @@ namespace AAEmu.Game.Models.Game.NPChar
         /// <returns>The first spawned NPC associated with the spawner, or null if no NPCs were successfully spawned.</returns>
         public override Npc ForceSpawn(uint objId)
         {
+            if (ClientMember != null)
+                return SpawnClientMember();
             if (SpawnedNpcs.Count == 0) InitializeSpawnableNpcs(Template);
             DoSpawn();
             return SpawnedNpcs.TryGetValue(SpawnerId, out var list) && list.Count > 0 ? list[0] : null;
@@ -529,7 +563,11 @@ namespace AAEmu.Game.Models.Game.NPChar
             lock (SpawnLock)
             {
                 // Проверяем, нужно ли планировать респавн
-                if (RespawnTime > 0 &&
+                if (Population != null)
+                {
+                    ReleaseClientSlot();
+                }
+                else if (RespawnTime > 0 &&
                     AreOtherNpcsInSpawnZone().Item2 + _scheduledCount < Template.MaxPopulation)
                 {
                     IncrementCount(true); // Увеличиваем счетчик для респавна
@@ -1011,16 +1049,21 @@ namespace AAEmu.Game.Models.Game.NPChar
         /// <summary>
         /// Adjusts the NPC's position to avoid collisions with other NPCs in the vicinity.
         /// </summary>
-        public static Vector3 AdjustMovePosition(Npc npc, int maxAttempts = 5)
+        public static Vector3 AdjustMovePosition(Npc npc, int maxAttempts = 5) =>
+            AdjustMovePosition(npc, npc.Transform.World.Position, maxAttempts);
+
+        internal static Vector3 AdjustMovePosition(Npc npc, Vector3 originalPos, int maxAttempts = 5)
         {
             var collisionRadius = GetCollisionRadiusForNpc(npc);
-            var originalPos = npc.Transform.CloneAsSpawnPosition();
-            var currentPos = originalPos.ToVector3();
+            var currentPos = originalPos;
+            var oldPosition = npc.Transform.World.Position;
+            var plannedDistance = Vector2.Distance(new(oldPosition.X, oldPosition.Y), new(originalPos.X, originalPos.Y));
+            var nearbyNpcs = WorldManager.GetAround<Npc>(npc, collisionRadius * 2 + plannedDistance);
 
             for (var i = 0; i < maxAttempts; i++)
             {
                 bool hasCollision = false;
-                foreach (var otherNpc in WorldManager.GetAround<Npc>(npc, collisionRadius * 2))
+                foreach (var otherNpc in nearbyNpcs)
                 {
                     if (CheckCollision(currentPos, otherNpc.Transform.Local.Position, collisionRadius))
                     {
@@ -1034,7 +1077,7 @@ namespace AAEmu.Game.Models.Game.NPChar
                     return currentPos;
                 }
 
-                currentPos = Vector3.Add(originalPos.ToVector3(),
+                currentPos = Vector3.Add(originalPos,
                     new Vector3(
                         (float)(Rand.NextDouble() * collisionRadius * 2 - collisionRadius),
                         (float)(Rand.NextDouble() * collisionRadius * 2 - collisionRadius),

@@ -1,4 +1,4 @@
-﻿namespace AAEmu.Game.Models.Game.World.Zones;
+namespace AAEmu.Game.Models.Game.World.Zones;
 
 public class ZoneGroup
 {
@@ -10,6 +10,7 @@ public class ZoneGroup
     public float Hight { get; set; }
     public uint TargetId { get; set; }
     public uint FactionChatRegionId { get; set; }
+    public bool EnablePhysicsCollisionDamage { get; set; } = true;
     public bool PirateDesperado { get; set; }
     public uint FishingSeaLootPackId { get; set; }
     public uint FishingLandLootPackId { get; set; }

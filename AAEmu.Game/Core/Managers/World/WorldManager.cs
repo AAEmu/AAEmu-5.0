@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -45,7 +45,7 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
     private static Logger Logger { get; } = LogManager.GetCurrentClassLogger();
     private bool _loaded;
 
-    private Dictionary<uint, InstanceWorld> _worlds;
+    private ConcurrentDictionary<uint, InstanceWorld> _worlds;
     private Dictionary<uint, uint> _worldIdByZoneId;
     private Dictionary<uint, List<uint>> _zonesByWorldId;
     private Dictionary<uint, WorldInteractionGroup> _worldInteractionGroups;
@@ -112,6 +112,8 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
         // Players
         foreach (var character in GetAllCharacters())
         {
+            if (character.Transform != null)
+                SpawnManager.Instance.ActivateNpcZone(GetWorld(character.Transform.WorldId), character.Transform.ZoneId);
             CombatTick(character);
             RegenTick(character);
             BreathTick(character);
@@ -230,6 +232,7 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
                 worldNames.Add(worldName);
         }
 
+        var staticGeometry = new AAEmu.Game.Physics.Static.StaticGeometryManager();
         for (uint id = 0; id < worldNames.Count; id++)
         {
             var worldName = worldNames[(int)id];
@@ -263,7 +266,7 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
                     }
                 }
 
-                _worlds.Add(id, world);
+                if (!_worlds.TryAdd(id, world)) throw new InvalidOperationException($"Duplicate world {id}");
 
                 // cache zone keys to world reference
                 foreach (var zoneKey in world.ZoneKeys)
@@ -277,11 +280,6 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
 
                 world.Water = new WaterBodies();
 
-                // Create the WorldTemplate (lazy cell-data grid) and wire it to this World instance.
-                // WorldTemplate holds per-cell heightmap and static-geometry data (object.dat/statobjs.dat)
-                // that is loaded on first access via VerifyCellLoaded().
-                // Without this assignment world.Template stays null, IngestObjectDatIntoStaticGeometryIndex
-                // skips all worlds, and StaticGeometryIndex is never populated (NPCs fall through elevated floors).
                 if (world.CellX > 0 && world.CellY > 0)
                 {
                     var worldTemplate = new WorldTemplate
@@ -294,15 +292,24 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
                         HeightMaxCoefficient = world.HeightMaxCoefficient,
                         OceanLevel = world.OceanLevel,
                         ZoneKeys = world.ZoneKeys,
+                        XmlWorld = xmlWorld,
+                        StaticGeometry = staticGeometry,
                         XmlWorldZones = world.XmlWorldZones,
+                        GeoData = AppConfiguration.Instance.World.GeoDataMode ? AiGeoDataManager.Instance : null,
                         SpawnPosition = world.SpawnPosition,
+                        TerrainSamples = world.HeightMaps,
+                        TerrainCells = new bool[world.CellX, world.CellY],
                         ZoneKeyByRegions = new uint[world.CellX * SECTORS_PER_CELL, world.CellY * SECTORS_PER_CELL]
                     };
+                    for (var x = 0; x < world.Regions.GetLength(0); x++)
+                        for (var y = 0; y < world.Regions.GetLength(1); y++)
+                            worldTemplate.ZoneKeyByRegions[x, y] = world.Regions[x, y]?.ZoneKey ?? 0;
                     var cells = new WorldCell[world.CellX, world.CellY];
                     for (var cy = 0; cy < world.CellY; cy++)
                         for (var cx = 0; cx < world.CellX; cx++)
                             cells[cx, cy] = new WorldCell(cx, cy, worldTemplate);
                     worldTemplate.Cells = cells;
+                    worldTemplate.LoadZoneBaiFiles();
                     world.Template = worldTemplate;
                 }
             }
@@ -448,6 +455,7 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
 
                                             world.HeightMaps[sx, sy] = br.ReadUInt16();
                                         }
+                            if (world.Template?.TerrainCells is { } cells) cells[cellX, cellY] = true;
                         }
                     }
                 }
@@ -556,6 +564,7 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
 
                                             world.HeightMaps[oX, oY] = value;
                                         }
+                            if (world.Template?.TerrainCells is { } cells) cells[cellX, cellY] = true;
 
                             #endregion
                         }
@@ -602,6 +611,9 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
             }
         }
     }
+
+    internal InstanceWorld FindWorld(uint worldId) =>
+        _worlds != null && _worlds.TryGetValue(worldId, out var world) ? world : null;
 
     public virtual InstanceWorld GetWorld(uint worldId)
     {
@@ -673,27 +685,26 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
     /// <returns>Height value.</returns>
     public float GetHeight(uint zoneId, float x, float y)
     {
-        return GetHeight(zoneId, x, y, 0f);
+        return GetHeight(zoneId, x, y, (float?)null);
     }
 
     /// <summary>
     /// Returns the ground height for given coordinates in the specified zone.
-    /// When <paramref name="referenceZ"/> is non-zero the static geometry index is queried first
+    /// With an explicit <paramref name="referenceZ"/> the static geometry index is queried first
     /// to correctly resolve raised floors / cave interiors (фаза 1 геодаты).
     /// </summary>
-    public float GetHeight(uint zoneId, float x, float y, float referenceZ)
+    public float GetHeight(uint zoneId, float x, float y, float referenceZ) => GetHeight(zoneId, x, y, (float?)referenceZ);
+
+    private float GetHeight(uint zoneId, float x, float y, float? referenceZ)
     {
         var world = GetWorldByZone(zoneId);
         if (world == null)
             return 0f;
 
         // Try static geometry index first (respects raised floors, caves).
-        if (world.Physics?.StaticGeometryIndex != null && referenceZ != 0f)
-        {
-            var staticHeight = world.GetHeight(x, y, referenceZ);
-            if (staticHeight > 0f)
-                return staticHeight;
-        }
+        if (referenceZ is { } z && world.Physics?.StaticGeometryIndex is { } geometry &&
+            geometry.TryRaycastDown(x, y, z, out var floor))
+            return floor;
 
         // Legacy AiGeoDataManager path.
         if (AppConfiguration.Instance.World.GeoDataMode && world.Id > 0)
@@ -731,12 +742,9 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
         var pos = transform.World.Position;
 
         // Static geometry index path (respects raised floors / caves).
-        if (world.Physics?.StaticGeometryIndex != null)
-        {
-            var staticHeight = world.GetHeight(pos.X, pos.Y, pos.Z);
-            if (staticHeight > 0f)
-                return staticHeight;
-        }
+        if (world.Physics?.StaticGeometryIndex is { } geometry &&
+            geometry.TryRaycastDown(pos.X, pos.Y, pos.Z, out var floor))
+            return floor;
 
         // Legacy AiGeoDataManager path.
         if (AppConfiguration.Instance.World.GeoDataMode && transform.WorldId > 0)
@@ -995,8 +1003,8 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
             _baseUnits.TryAdd(baseUnit.ObjId, baseUnit);
         if (obj is Unit unit)
             _units.TryAdd(unit.ObjId, unit);
-        if (obj is Doodad doodad)
-            _doodads.TryAdd(doodad.ObjId, doodad);
+        if (obj is Doodad doodad && _doodads.TryAdd(doodad.ObjId, doodad) && doodad.Transform != null)
+            AAEmu.Game.Physics.Static.ShipDoodadCollision.Instance.Upsert(doodad.Transform.WorldId, doodad);
         if (obj is Npc npc)
             _npcs.TryAdd(npc.ObjId, npc);
         if (obj is Character character)
@@ -1025,6 +1033,12 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
         removed |= RemoveFromCollection(_baseUnits, objId, "base unit");
         removed |= RemoveFromCollection(_units, objId, "unit");
         removed |= RemoveFromCollection(_npcs, objId, "NPC");
+        if (_doodads.TryRemove(objId, out var doodad))
+        {
+            if (doodad.Transform != null)
+                AAEmu.Game.Physics.Static.ShipDoodadCollision.Instance.Remove(doodad.Transform.WorldId, objId);
+            removed = true;
+        }
 
         return removed;
     }
@@ -1058,8 +1072,8 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
             _baseUnits.TryRemove(obj.ObjId, out _);
         if (obj is Unit)
             _units.TryRemove(obj.ObjId, out _);
-        if (obj is Doodad)
-            _doodads.TryRemove(obj.ObjId, out _);
+        if (obj is Doodad doodad && _doodads.TryRemove(new KeyValuePair<uint, Doodad>(obj.ObjId, doodad)) && doodad.Transform != null)
+            AAEmu.Game.Physics.Static.ShipDoodadCollision.Instance.Remove(doodad.Transform.WorldId, obj.ObjId);
         if (obj is Npc)
             _npcs.TryRemove(obj.ObjId, out _);
         if (obj is Character)
@@ -1173,7 +1187,7 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
             return;
 
         // Создаём копию списка, чтобы избежать ошибок при итерации
-        foreach (var child in obj.Transform.Children.ToList())
+        foreach (var child in obj.Transform.Children)
         {
             if (child != null)
             {
@@ -1195,6 +1209,10 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
     {
         if (obj == null)
             return;
+
+        if (obj is Doodad doodad && doodad.Transform != null && _doodads.TryGetValue(doodad.ObjId, out var current) &&
+            ReferenceEquals(current, doodad))
+            AAEmu.Game.Physics.Static.ShipDoodadCollision.Instance.Upsert(doodad.Transform.WorldId, doodad);
 
         var targetRegion = GetRegion(obj); // целевой регион (учитывая корневой объект)
         var currentRegion = obj.Region;
@@ -1223,7 +1241,7 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
             return;
 
         // Create a copy to avoid modification issues during iteration.
-        var copy = obj.Transform.Children.ToList();
+        var copy = obj.Transform.Children;
         foreach (var child in copy)
         {
             if (child != null)
@@ -1512,6 +1530,13 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
         }
     }
 
+    internal void CopyCharactersTo(List<Character> characters)
+    {
+        characters.Clear();
+        foreach (var entry in _characters)
+            characters.Add(entry.Value);
+    }
+
     public List<Character> GetAllCharacters()
     {
         return _characters.Values.ToList();
@@ -1583,6 +1608,7 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
 
     public void InitializePhysics()
     {
+        AAEmu.Game.Physics.Static.GeometryLogBridge.Attach();
         foreach (var (_, world) in _worlds)
         {
             world.Physics = new PhysicsManager();
@@ -1596,7 +1622,6 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
     {
         foreach (var (_, world) in _worlds)
         {
-            world.Physics.InitializeTerrain();
             world.Physics.StartPhysics();
         }
     }
@@ -1627,8 +1652,8 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
         newInstance.ZoneKeys = originalWorld.ZoneKeys;
         newInstance.HeightMaps = originalWorld.HeightMaps; // TODO: takes too long to copy, client disconnects .CloneJson();
         newInstance.XmlWorldZones = originalWorld.XmlWorldZones; // TODO: copy loop
-        newInstance.Physics = originalWorld.Physics;  // TODO: copy is looped .CloneJson();
-        newInstance.Physics.SimulationWorld.Id = newInstance.Id;
+        newInstance.Template = originalWorld.Template;
+        newInstance.Physics = new PhysicsManager { SimulationWorld = newInstance };
         newInstance.Water = originalWorld.Water; // TODO: .CloneJson();
         var dx = originalWorld.CellX * SECTORS_PER_CELL;
         var dy = originalWorld.CellY * SECTORS_PER_CELL;
@@ -1637,21 +1662,28 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
         {
             for (var x = 0; x < dx; x++)
             {
-                newInstance.Regions[x, y] = new Region(newInstance.Id, x, y, originalWorld.ZoneKeys[0]);
+                newInstance.Regions[x, y] = new Region(newInstance.Id, x, y, originalWorld.Regions[x, y]?.ZoneKey ?? 0);
             }
         }
 
-        newInstance.Physics.SimulationWorld.Regions = newInstance.Regions;
+        newInstance.Physics.Initialize();
         //SpawnManager.Instance.CloneNpcEventSpawners((byte)originalWorld.TemplateId, (byte)newInstance.Id);
 
-        _worlds.Add(newInstance.Id, newInstance);
+        if (!_worlds.TryAdd(newInstance.Id, newInstance)) throw new InvalidOperationException($"Duplicate instance {newInstance.Id}");
+        newInstance.Physics.StartPhysics();
 
         return newInstance;
     }
 
     public void RemoveWorld(uint worldId)
     {
-        if (!_worlds.Remove(worldId))
+        if (_worlds.TryRemove(worldId, out var removedWorld))
+        {
+            SpawnManager.Instance.RemoveNpcWorld(worldId);
+            removedWorld.Physics?.Dispose();
+            AAEmu.Game.Physics.Static.ShipDoodadCollision.Instance.RemoveWorld(worldId);
+        }
+        else
         {
             Logger.Info($"[Dungeon] couldn't remove the dungeon id={worldId}!");
         }
@@ -1780,6 +1812,24 @@ public class WorldManager : Singleton<WorldManager>, IWorldManager
         }
 
         return float.NaN; // Not found
+    }
+
+    internal bool TryGetRecordedNpcFloor(uint zoneId, Vector3 position, float maxDrop, float maxRise, out float floor)
+    {
+        floor = float.NaN;
+        var bestDelta = float.PositiveInfinity;
+        foreach (var triangle in _navMeshCollector.GetTrianglesAt(zoneId, new(position.X, position.Y)))
+        {
+            var z = InterpolateZFromTriangle(triangle, position.X, position.Y);
+            var delta = z - position.Z;
+            if (delta >= -maxDrop && delta <= maxRise && MathF.Abs(delta) < bestDelta)
+            {
+                floor = z;
+                bestDelta = MathF.Abs(delta);
+            }
+        }
+
+        return float.IsFinite(floor);
     }
 
     /// <summary>

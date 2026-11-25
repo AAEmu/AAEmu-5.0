@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 
 using AAEmu.Game.Models.Game.Units;
@@ -9,8 +9,8 @@ namespace AAEmu.Game.Models.Game.Skills.Plots.Tree;
 public class PlotState
 {
     private const int DefaultVariableCapacity = 16;
-    private bool _cancellationRequest;
-    private bool _finishChanneling;
+    private volatile bool _cancellationRequest;
+    private volatile bool _finishChanneling;
     public Dictionary<uint, int> Tickets { get; set; }
     public int[] Variables { get; set; }
     public byte CombatDiceRoll { get; set; }

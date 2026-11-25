@@ -1,6 +1,4 @@
-﻿using System;
-
-using AAEmu.Game.Core.Packets.G2C;
+﻿using AAEmu.Game.Core.Packets.G2C;
 using AAEmu.Game.Models.Game.Models;
 using AAEmu.Game.Models.Game.Skills;
 using AAEmu.Game.Models.Game.Units.Movements;
@@ -135,10 +133,17 @@ public class ReturnStateBehavior : BaseCombatBehavior
     {
         var moveSpeed = Ai.GetRealMovementSpeed(Ai.Owner.BaseMoveSpeed);
         var moveFlags = Ai.GetRealMovementFlags(moveSpeed);
-        moveSpeed *= delta.Milliseconds / 1000.0;
+        moveSpeed *= delta.TotalSeconds;
 
         // Move towards idle position
-        Ai.Owner.MoveTowards(Ai.IdlePosition, (float)moveSpeed, moveFlags);
+        var route = Ai.NextRouteStep(NpcRouteKind.Return, 0, Ai.IdlePosition, out var waypoint);
+        if (route is NpcRouteStep.Waypoint or NpcRouteStep.Legacy or NpcRouteStep.Direct)
+        {
+            var result = Ai.Owner.MoveTowards(waypoint, (float)moveSpeed, moveFlags,
+                route == NpcRouteStep.Waypoint ? 0.5f : 1f);
+            if (route == NpcRouteStep.Waypoint && result == AAEmu.Game.Models.Game.NPChar.MoveResult.Stuck)
+                Ai.ReportRouteStuck(NpcRouteKind.Return, 0);
+        }
 
         // Check completion conditions
         var distanceToIdle = MathUtil.CalculateDistance(Ai.IdlePosition, Ai.Owner.Transform.World.Position);
@@ -162,7 +167,15 @@ public class ReturnStateBehavior : BaseCombatBehavior
         if (distanceToIdle > TeleportThreshold)
         {
             //Ai.Owner.MoveTowards(Ai.IdlePosition, EmergencyTeleportSpeed);
-            Ai.Owner.Transform.Local.SetPosition(Ai.IdlePosition); // Teleport to idle position
+            var idlePosition = Ai.IdlePosition;
+            if (Ai.Owner.TryResolveMovementSurface(idlePosition, idlePosition.Z, out var surface))
+            {
+                idlePosition.Z = surface.Height;
+                Ai.Owner.ApplyResolvedMovementHeight(surface);
+                Ai.IdlePosition = idlePosition;
+            }
+
+            Ai.Owner.Transform.Local.SetPosition(idlePosition); // Teleport to resolved idle position
             Ai.Owner.StopMovement();
         }
 

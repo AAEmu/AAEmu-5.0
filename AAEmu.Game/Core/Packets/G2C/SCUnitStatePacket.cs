@@ -1,4 +1,4 @@
-﻿using AAEmu.Commons.Network;
+using AAEmu.Commons.Network;
 using AAEmu.Commons.Utils;
 using AAEmu.Game.Core.Managers;
 using AAEmu.Game.Core.Network.Game;
@@ -145,12 +145,6 @@ public class SCUnitStatePacket : GamePacket
         }
         else
             stream.Write("");
-
-        if (npc is not null)
-        {
-            var referenceHeight = npc.GetReferenceHeight(_unit.Transform.Local.Position.X, _unit.Transform.Local.Position.Y, _unit.Transform.Local.Position.Z, _unit.Transform.ZoneId);
-            _unit.Transform.Local.SetHeight(referenceHeight);
-        }
 
         stream.WritePosition(_unit.Transform.Local.Position);
         stream.Write(_unit.Scale); // scale
@@ -647,7 +641,7 @@ public class SCUnitStatePacket : GamePacket
         stream.Write(buff.Caster?.Level ?? 1); // sourceLevel
         stream.Write(buff.AbLevel);            // sourceAbLevel ushort
         stream.WritePisc(0, buff.GetTimeElapsed(), 0, 0u); // add in 3.0.3.0
-        stream.WritePisc(buff.Template.BuffId, 1, 0, 0u);  // add in 3.0.3.0
+        stream.WritePisc(buff.Template.BuffId, (uint)Math.Max(1, buff.Stack), 0, 0u);  // add in 3.0.3.0
     }
 
     #region CharacterInfo_3EB0

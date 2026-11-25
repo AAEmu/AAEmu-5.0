@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 
@@ -29,19 +29,14 @@ public class UnitRequirementsGameData : Singleton<UnitRequirementsGameData>, IGa
     private Logger Logger = LogManager.GetCurrentClassLogger();
 
     /// <summary>
-    /// Id, unit_reqs
-    /// </summary>
-    private Dictionary<uint, UnitReqs> _unitReqs { get; set; }
-
-    /// <summary>
     /// owner_type, owner_id, unit_reqs
     /// </summary>
-    private Dictionary<string, List<UnitReqs>> _unitReqsByOwnerType { get; set; }
+    private readonly Dictionary<(string Type, uint Id), List<UnitReqs>> _requirements = [];
+    private static readonly List<UnitReqs> NoRequirements = [];
 
     public void Load(SqliteConnection connection, SqliteConnection connection2)
     {
-        _unitReqs = new();
-        _unitReqsByOwnerType = new();
+        _requirements.Clear();
 
         // Set of gathering/harvesting/mining skills, used to apply WorldConfig.GatheringMinLevel below.
         var gatheringSkillIds = LoadGatheringSkillIds(connection);
@@ -76,10 +71,9 @@ public class UnitRequirementsGameData : Singleton<UnitRequirementsGameData>, IGa
                 gatheringClampCount++;
             }
 
-            _unitReqs.TryAdd(t.Id, t);
-            if (!_unitReqsByOwnerType.ContainsKey(t.OwnerType))
-                _unitReqsByOwnerType.TryAdd(t.OwnerType, new List<UnitReqs>());
-            _unitReqsByOwnerType[t.OwnerType].Add(t);
+            var key = (t.OwnerType, t.OwnerId);
+            if (!_requirements.TryGetValue(key, out var rows)) _requirements[key] = rows = [];
+            rows.Add(t);
             indx++;
         }
         #endregion
@@ -138,17 +132,27 @@ public class UnitRequirementsGameData : Singleton<UnitRequirementsGameData>, IGa
         return result;
     }
 
+    internal bool MeetsProcRequirements(uint id, bool any, Unit owner, Unit target)
+        => MeetsRequirements("ItemProc", id, any, owner, target);
+
+    private bool MeetsRequirements(string ownerType, uint id, bool any, BaseUnit owner, BaseUnit target)
+    {
+        if (!_requirements.TryGetValue((ownerType, id), out var rows)) return true;
+        foreach (var row in rows)
+        {
+            var passed = row.Validate(owner, target).ResultKey == SkillResultKeys.ok;
+            if (passed == any) return any;
+        }
+        return !any;
+    }
+
     public void PostLoad()
     {
         // Maybe bind requirement system directly into target templates for optimization?
     }
 
-    private IEnumerable<UnitReqs> GetRequirement(string ownerType, uint ownerId)
-    {
-        if (!_unitReqsByOwnerType.TryGetValue(ownerType, out var unitReqsMap))
-            return null;
-        return unitReqsMap.Where(x => x.OwnerId == ownerId);
-    }
+    private List<UnitReqs> GetRequirement(string ownerType, uint ownerId) =>
+        _requirements.GetValueOrDefault((ownerType, ownerId)) ?? NoRequirements;
 
     public List<UnitReqs> GetSkillRequirements(uint skillId)
     {
@@ -227,7 +231,7 @@ public class UnitRequirementsGameData : Singleton<UnitRequirementsGameData>, IGa
 
         // if (skillTemplate == null)
         //     return new UnitReqsValidationResult(SkillResultKeys.skill_invalid_skill, 0, 0);
-        var reqs = GetSkillRequirements(skillTemplate.Id);
+        var reqs = GetRequirement("Skill", skillTemplate.Id);
         if (reqs.Count == 0)
             return new UnitReqsValidationResult(SkillResultKeys.ok, 0, 0); // SkillResult.Success; // No requirements, we're good
 
@@ -280,68 +284,17 @@ public class UnitRequirementsGameData : Singleton<UnitRequirementsGameData>, IGa
                     lastFailedCheckResult = lastCheckResult;
             }
 
-            if (skillTemplate.OrUnitReqs)
-            {
-                // If OrUnitReqs is set, stop checking at the first hit
-                res = true;
-                break;
-            }
-
+            if (skillTemplate.OrUnitReqs && reqRes)
+                return new UnitReqsValidationResult(SkillResultKeys.ok, 0, 0);
             res &= reqRes;
         }
 
         return res ? new UnitReqsValidationResult(SkillResultKeys.ok, 0, 0) : lastFailedCheckResult;
     }
 
-    public bool CanTriggerSphere(Spheres sphere, BaseUnit ownerUnit)
-    {
-        var reqs = GetSphereRequirements(sphere.Id);
-        if (reqs.Count == 0)
-            return true; // No requirements, we're good
+    public bool CanTriggerSphere(Spheres sphere, BaseUnit ownerUnit) =>
+        MeetsRequirements("Sphere", sphere.Id, sphere.OrUnitReqs, ownerUnit, (ownerUnit as Unit)?.CurrentTarget ?? ownerUnit);
 
-        var target = (ownerUnit as Unit)?.CurrentTarget ?? ownerUnit;
-
-        var res = !sphere.OrUnitReqs;
-        foreach (var unitReq in reqs)
-        {
-            var validateRes = unitReq.Validate(ownerUnit, target);
-            var reqRes = validateRes.ResultKey == SkillResultKeys.ok;
-
-            if (sphere.OrUnitReqs)
-            {
-                // If OrUnitReqs is set, stop checking at the first hit
-                res = true;
-                break;
-            }
-
-            res &= reqRes;
-        }
-        return res;
-    }
-
-    public bool CanComponentRun(QuestComponentTemplate questComponent, BaseUnit ownerUnit)
-    {
-        var reqs = GetQuestComponentRequirements(questComponent.Id);
-        if (reqs.Count == 0)
-            return true; // No requirements, we're good
-
-        var target = (ownerUnit as Unit)?.CurrentTarget ?? ownerUnit;
-
-        var res = !questComponent.OrUnitReqs;
-        foreach (var unitReq in reqs)
-        {
-            var validateRes = unitReq.Validate(ownerUnit, target);
-            var reqRes = validateRes.ResultKey == SkillResultKeys.ok;
-
-            if (questComponent.OrUnitReqs)
-            {
-                // If OrUnitReqs is set, stop checking at the first hit
-                res = true;
-                break;
-            }
-
-            res &= reqRes;
-        }
-        return res;
-    }
+    public bool CanComponentRun(QuestComponentTemplate questComponent, BaseUnit ownerUnit) =>
+        MeetsRequirements("QuestComponent", questComponent.Id, questComponent.OrUnitReqs, ownerUnit, (ownerUnit as Unit)?.CurrentTarget ?? ownerUnit);
 }

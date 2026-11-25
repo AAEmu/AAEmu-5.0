@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
@@ -74,8 +74,9 @@ method public void Use(BaseUnit caster, uint skillId) runs in a loop:
  */
 namespace AAEmu.Game.Models.Game.DoodadObj;
 
-public class Doodad : BaseUnit
+public partial class Doodad : BaseUnit
 {
+    private readonly object _phaseLock = new();
     private const int MaxFastForwardInitialGrowthDelayMs = 2000;
 
     private static readonly WaitCallback s_SaveCallback = obj =>
@@ -153,9 +154,14 @@ public class Doodad : BaseUnit
         get => _funcGroupId;
         set
         {
+            lock (_phaseLock)
             if (value != _funcGroupId)
             {
+                if (FuncTask is DoodadFuncTimerTask)
+                    TryCancelFuncTask();
                 _funcGroupId = value;
+                if (Region != null)
+                    AAEmu.Game.Physics.Static.ShipDoodadCollision.Instance.Upsert(Transform.WorldId, this);
                 PhaseTime = DateTime.UtcNow; // Save PhaseTime at start of new phase (group)
                 OverridePhaseTime = DateTime.MinValue; // ИСПРАВЛЕНИЕ: Сбрасываем старое время из базы для новых фаз!
                 _timeLeftCacheTick = 0;
@@ -226,7 +232,12 @@ public class Doodad : BaseUnit
     public int PuzzleGroup { get; set; } = -1; // -1 off
     public DoodadSpawner Spawner { get; set; }
     public uint SourceTemplateId { get; set; }
-    public DoodadFuncTask FuncTask { get; set; }
+    private DoodadFuncTask _funcTask;
+    public DoodadFuncTask FuncTask
+    {
+        get { lock (_phaseLock) return _funcTask; }
+        set { lock (_phaseLock) _funcTask = value; }
+    }
     public DateTime FreshnessTime { get; set; }
     public bool IsRebuy { get; set; }
     //public bool IsGoods { get; set; } // указываем, что это бэкпак региональных товаров
@@ -685,14 +696,43 @@ public class Doodad : BaseUnit
 
     private void TryCancelFuncTask()
     {
-        if (FuncTask != null)
+        lock (_phaseLock)
         {
-            FuncTask.Cancel();
-            FuncTask = null;
+            var task = _funcTask;
+            _funcTask = null;
+            task?.Cancel();
+        }
+    }
+
+    internal void RunPhaseTimer(DoodadFuncTimerTask timer, BaseUnit caster, int nextPhase)
+    {
+        lock (_phaseLock)
+        {
+            if (_deleted || !ReferenceEquals(_funcTask, timer))
+                return;
+
+            _funcTask = null;
+            ListGroupId.Clear();
+            DoChangePhase(caster, nextPhase);
+
+            if (_deleted || FuncGroupId != nextPhase)
+                return;
+            // Timed treasure chests distribute their loot on entry to the final phase.
+            foreach (var func in DoodadManager.Instance.GetFuncsForGroup((uint)nextPhase))
+            {
+                if (func.FuncType is "DoodadFuncLootItem" or "DoodadFuncLootPack" && !IsGroupKindStart((uint)nextPhase))
+                    DoFunc(caster, 0, func);
+            }
         }
     }
 
     public bool DoChangePhase(BaseUnit caster, int nextPhase)
+    {
+        lock (_phaseLock)
+            return ChangePhaseLocked(caster, nextPhase);
+    }
+
+    private bool ChangePhaseLocked(BaseUnit caster, int nextPhase)
     {
         if (nextPhase <= 0)
             return false;

@@ -1,4 +1,4 @@
-﻿namespace AAEmu.Game.Models.Game.Skills.Buffs;
+namespace AAEmu.Game.Models.Game.Skills.Buffs;
 
 public enum BuffEventTriggerKind
 {
@@ -23,5 +23,9 @@ public enum BuffEventTriggerKind
     DamagedCollision = 19,
     Immotality = 20,
     Time = 21,
-    KillAny = 22
+    KillAny = 22,
+    Any = 23,
+    RemoveNeedBuff = 24,
+    UserCancel = 25,
+    Absorption = 29
 }

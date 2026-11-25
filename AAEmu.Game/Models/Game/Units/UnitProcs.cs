@@ -1,54 +1,36 @@
-﻿using System;
-using System.Collections.Generic;
-using AAEmu.Game.Core.Managers;
 using AAEmu.Game.Models.Game.Items.Procs;
+using AAEmu.Game.Models.Game.Skills;
 
 namespace AAEmu.Game.Models.Game.Units;
 
-public class UnitProcs
+public class UnitProcs(Unit owner)
 {
-    private List<ItemProc> _procs;
-    private Dictionary<ProcChanceKind, List<ItemProc>> _procsByChanceKind;
+    public Unit Owner { get; } = owner;
+    private readonly object _sync = new();
+    private volatile ItemProc[] _equipped = [];
 
-    public Unit Owner { get; set; }
-
-    public UnitProcs(Unit owner)
+    internal void UpdateEquipment(HashSet<uint> ids)
     {
-        Owner = owner;
-        _procsByChanceKind = new Dictionary<ProcChanceKind, List<ItemProc>>();
-        _procs = new List<ItemProc>();
-    }
-
-    public void AddProc(uint procId)
-    {
-        var proc = new ItemProc(procId);
-        _procs.Add(proc);
-        if (!_procsByChanceKind.ContainsKey(proc.Template.ChanceKind))
-            _procsByChanceKind.Add(proc.Template.ChanceKind, new List<ItemProc>());
-        _procsByChanceKind[proc.Template.ChanceKind].Add(proc);
-    }
-
-    public void RemoveProc(uint procId)
-    {
-        var procTemplate = ItemManager.Instance.GetItemProcTemplate(procId);
-
-        if (_procsByChanceKind.ContainsKey(procTemplate.ChanceKind))
-            _procsByChanceKind[procTemplate.ChanceKind].RemoveAll(p => p.TemplateId == procId);
-    }
-
-    public void RollProcsForKind(ProcChanceKind kind)
-    {
-        if (!_procsByChanceKind.ContainsKey(kind))
-            return;
-        var procs = _procsByChanceKind[kind];
-
-        foreach (var proc in procs)
+        lock (_sync)
         {
-            if (proc.LastProc.AddSeconds(proc.Template.CooldownSec) <= DateTime.UtcNow)
-                continue;
-
-            proc.Apply(Owner);
-            proc.LastProc = DateTime.UtcNow;
+            var next = new List<ItemProc>(ids.Count);
+            foreach (var id in ids)
+            {
+                ItemProc proc = null;
+                foreach (var current in _equipped)
+                    if (current.TemplateId == id) { proc = current; break; }
+                proc ??= new ItemProc(id);
+                if (proc.Template?.SkillTemplate != null) next.Add(proc);
+            }
+            _equipped = next.ToArray();
         }
+    }
+
+    public void RollProcsForKind(ProcChanceKind kind, Unit other = null, Skill fired = null, bool finisher = false)
+    {
+        if (fired?.FromItemProc == true) return;
+        foreach (var proc in _equipped)
+            if (proc.Template.ChanceKind == kind)
+                proc.Apply(Owner, other, fired, finisher);
     }
 }

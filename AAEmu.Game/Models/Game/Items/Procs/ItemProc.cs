@@ -1,5 +1,6 @@
 using System;
-using AAEmu.Commons.Utils;
+using AAEmu.Game.GameData;
+using AAEmu.Game.Models.Game.Skills.Static;
 using AAEmu.Game.Core.Managers;
 using AAEmu.Game.Models.Game.Skills;
 using AAEmu.Game.Models.Game.Units;
@@ -11,33 +12,57 @@ namespace AAEmu.Game.Models.Game.Items.Procs;
 /// </summary>
 public class ItemProc
 {
-    public uint TemplateId { get; set; }
-    public ItemProcTemplate Template { get; set; }
-    public DateTime LastProc { get; set; }
+    public uint TemplateId { get; }
+    public ItemProcTemplate Template { get; }
+    public DateTime LastProc { get; private set; }
 
-    public ItemProc(uint templateId)
+    public ItemProc(uint templateId) : this(ItemManager.Instance.GetItemProcTemplate(templateId)) { }
+
+    internal ItemProc(ItemProcTemplate template)
     {
-        TemplateId = templateId;
-        Template = ItemManager.Instance.GetItemProcTemplate(templateId);
-        LastProc = DateTime.MinValue;
+        Template = template;
+        TemplateId = template?.Id ?? 0;
     }
 
-    public bool Apply(Unit owner, bool ignoreRoll = false)
+    private int _inFlight;
+
+    public bool Apply(Unit owner, bool ignoreRoll = false) => Apply(owner, null, null, false, ignoreRoll);
+
+    internal bool Apply(Unit owner, Unit other, Skill fired, bool finisher, bool ignoreRoll = false)
     {
-        if (DateTime.UtcNow < LastProc.AddSeconds(Template.CooldownSec))
+        var template = Template;
+        if (owner == null || template?.SkillTemplate == null || fired?.FromItemProc == true ||
+            !ItemProcRules.FinisherAllows(template.Finisher, finisher) ||
+            !ItemProcRules.TriggerMatches(template.TriggerSkillId, template.TriggerTagId, fired?.Id ?? 0,
+                template.TriggerTagId > 0 && fired != null && SkillManager.Instance.GetSkillTags(fired.Id).Contains(template.TriggerTagId)))
             return false;
 
-        if (ignoreRoll || Rand.Next(0, 100) > Template.ChanceRate)
-            return false;
-
-        var caster = SkillCaster.GetByType(SkillCasterType.Unit);
-        caster.ObjId = owner.ObjId;
-
-        var target = SkillCastTarget.GetByType(SkillCastTargetType.Doodad);
-        target.ObjId = owner.ObjId;
-
-        var skill = new Skill(Template.SkillTemplate);
-        skill.Use(owner, caster, target, null, false, out _);
-        return true;
+        if (Interlocked.Exchange(ref _inFlight, 1) != 0) return false;
+        try
+        {
+            if (ItemProcRules.CooldownBlocks(LastProc, template.CooldownSec, DateTime.UtcNow) ||
+                owner.Cooldowns.CheckCooldown(template.SkillId) ||
+                (!ignoreRoll && !ItemProcRules.RollPasses(template.ChanceRate, Random.Shared.Next(100))))
+                return false;
+            var required = ItemProcRules.RequirementTargetIsOwner(template.ChanceKind) ? owner : other ?? owner;
+            if (!UnitRequirementsGameData.Instance.MeetsProcRequirements(template.Id, template.OrUnitReqs, owner, required))
+                return false;
+            var target = ItemProcRules.TargetSide(template.SkillTemplate.TargetType) switch
+            {
+                ItemProcTargetSide.Owner => owner,
+                ItemProcTargetSide.Other => other,
+                _ => null
+            };
+            if (target == null) return false;
+            var skill = new Skill(template.SkillTemplate) { FromItemProc = true };
+            if (skill.Use(owner, new SkillCasterUnit(owner.ObjId), new SkillCastUnitTarget(target.ObjId), null, true, out _) != SkillResult.Success)
+                return false;
+            LastProc = DateTime.UtcNow;
+            return true;
+        }
+        finally
+        {
+            Volatile.Write(ref _inFlight, 0);
+        }
     }
 }

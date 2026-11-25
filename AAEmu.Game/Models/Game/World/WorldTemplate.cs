@@ -13,6 +13,9 @@ using AAEmu.Game.Models.Game.World.Transform;
 using AAEmu.Game.Models.Game.World.Xml;
 using AAEmu.Game.Models.Game.World.Zones;
 using AAEmu.Game.Utils;
+using AAEmu.Game.Physics;
+using AAEmu.Game.Physics.Static;
+using AAEmu.Geometry;
 
 using NLog;
 
@@ -24,6 +27,24 @@ namespace AAEmu.Game.Models.Game.World;
 public class WorldTemplate
 {
     private static Logger Logger = LogManager.GetCurrentClassLogger();
+
+    internal StaticGeometryManager StaticGeometry { get; init; } = new();
+    internal WorldStaticGeometryIndex StaticGeometryIndex { get; }
+
+    public WorldTemplate()
+    {
+        StaticGeometryIndex = new WorldStaticGeometryIndex
+        {
+            GeometryAt = GeometryAt,
+            ResidentBrushCount = () => StaticGeometry.ResidentBrushCount(Id)
+        };
+    }
+
+    internal StaticCollision GeometryAt(float x, float y)
+    {
+        var zone = GetZoneKey(x, y);
+        return zone == 0 ? StaticCollision.Empty : StaticGeometry.GetZone(this, zone);
+    }
 
     /// <summary>
     /// TemplateId for this world
@@ -66,7 +87,50 @@ public class WorldTemplate
     /// <summary>
     /// Collection of ZoneKeys per Region
     /// </summary>
-    public uint[,] ZoneKeyByRegions { get; set; }
+    public uint[,] ZoneKeyByRegions
+    {
+        get => StaticGeometryIndex.ZoneKeyByRegions;
+        set => StaticGeometryIndex.ZoneKeyByRegions = value;
+    }
+
+    internal ushort[,] TerrainSamples { get; init; }
+    internal bool[,] TerrainCells { get; init; }
+
+    public uint GetZoneKey(float x, float y)
+    {
+        var grid = ZoneKeyByRegions;
+        if (grid == null || !(x >= 0 && y >= 0 && x < grid.GetLength(0) * WorldManager.REGION_SIZE && y < grid.GetLength(1) * WorldManager.REGION_SIZE))
+            return 0;
+        return grid[(int)x / WorldManager.REGION_SIZE, (int)y / WorldManager.REGION_SIZE];
+    }
+
+    public bool TryGetHeight(float x, float y, out float height) =>
+        TrySampleHeight(TerrainSamples, TerrainCells, HeightMaxCoefficient, x, y, out height);
+
+    internal static bool TrySampleHeight(ushort[,] samples, bool[,] cells, double coefficient, float x, float y, out float height)
+    {
+        height = 0;
+        if (samples == null || !(coefficient > 0) || !(x >= 0 && y >= 0 && x < samples.GetLength(0) * 2 && y < samples.GetLength(1) * 2))
+            return false;
+        var sx = (int)(x * 0.5f);
+        var sy = (int)(y * 0.5f);
+        var nextX = Math.Min(sx + 1, samples.GetLength(0) - 1);
+        var nextY = Math.Min(sy + 1, samples.GetLength(1) - 1);
+        var tx = x * 0.5f - sx;
+        var ty = y * 0.5f - sy;
+        if (cells != null)
+        {
+            const int size = WorldManager.CELL_HMAP_RESOLUTION;
+            if (!cells[sx / size, sy / size]) return false;
+            if (tx == 0 || !cells[nextX / size, sy / size]) nextX = sx;
+            if (ty == 0 || !cells[sx / size, nextY / size]) nextY = sy;
+            if (!cells[nextX / size, nextY / size]) return false;
+        }
+        var lower = World.Lerp(samples[sx, sy], samples[nextX, sy], tx);
+        var upper = World.Lerp(samples[sx, nextY], samples[nextX, nextY], tx);
+        height = (float)(World.Lerp(lower, upper, ty) / coefficient);
+        return true;
+    }
 
     /// <summary>
     /// List of levels inside this world (Zone Keys)
@@ -104,7 +168,11 @@ public class WorldTemplate
     /// <summary>
     /// (PathX, PathY), BaiLoader
     /// </summary>
-    public ConcurrentDictionary<(uint, uint), BaseBaiLoader> PathBaiLoader { get; init; } = new();
+    private readonly Dictionary<(int X, int Y), BaseBaiLoader> _pathAreas = [];
+    private readonly Queue<(int X, int Y)> _loadedPaths = new();
+    private readonly Lock _areaLock = new();
+    private static readonly SemaphoreSlim AreaLoadSlots = new(4);
+    private const int MaxResidentPathAreas = 256;
 
     /// <summary>
     /// Gets heightmap height at target position (not smoothened)
@@ -114,11 +182,13 @@ public class WorldTemplate
     /// <returns></returns>
     public float GetRawHeightMapHeight(int x, int y)
     {
+        if (x < 0 || y < 0 || !(HeightMaxCoefficient > 0)) return 0;
         var cellX = x / WorldManager.CELL_SIZE;
         var cellY = y / WorldManager.CELL_SIZE;
         if (cellX < 0 || cellX >= CellX || cellY < 0 || cellY >= CellY)
             return 0f; // out of bounds
-        var cell = Cells[cellX, cellY].VerifyCellLoaded();
+        var cell = Cells[cellX, cellY]?.VerifyCellLoaded();
+        if (cell?.HeightMap == null) return 0;
         var sx = x % WorldManager.CELL_SIZE / 2;
         var sy = y % WorldManager.CELL_SIZE / 2;
         return (float)(cell.HeightMap[sx, sy] / HeightMaxCoefficient);
@@ -170,6 +240,10 @@ public class WorldTemplate
     /// <returns></returns>
     public float GetHeight(float x, float y)
     {
+        if (TryGetHeight(x, y, out var heightFromMap))
+            return heightFromMap;
+        if (!(x >= 0 && y >= 0 && x < CellX * WorldManager.CELL_SIZE && y < CellY * WorldManager.CELL_SIZE))
+            return 0f;
         // Get bordering points
         var border = FindNearestSignificantPoints((int)Math.Floor(x), (int)Math.Floor(y));
 
@@ -211,35 +285,63 @@ public class WorldTemplate
 
     public void LoadZoneBaiFiles()
     {
-        if (!AppConfiguration.Instance.World.GeoDataMode)
-            return; // Don't load navmesh if GeoDataMode is disabled
-
         foreach (var zoneKey in ZoneKeys)
         {
-            var worldFolder = Path.Combine("game", "worlds", Name, "zone", zoneKey.ToString());
-            var baiFilesList = ClientFileManager.GetFilesInDirectory(worldFolder, "*.bai", false).ToArray();
-            if (baiFilesList.Length <= 0)
+            if (XmlWorldZones == null || !XmlWorldZones.TryGetValue(zoneKey, out var zone))
                 continue;
-
-            var zoneBaiLoader = new BaseBaiLoader(this);
-            zoneBaiLoader.LoadBaiFilesFromFolder(zoneKey.ToString());
-            ZoneBaiLoader.Add(zoneKey, zoneBaiLoader);
+            var loader = new BaseBaiLoader(this);
+            if (loader.LoadAreaMission(zoneKey.ToString(), zoneKey,
+                new Vector3(zone.OriginX * WorldManager.CELL_SIZE, zone.OriginY * WorldManager.CELL_SIZE, 0)))
+                ZoneBaiLoader[zoneKey] = loader;
         }
     }
 
     public BaseBaiLoader GetBaiByPos(Vector3 pos)
     {
-        if (ZoneBaiLoader.Count > 0)
-            return ZoneBaiLoader.Values.First(); // TODO: Pick the actually correct zone
+        TryGetAreaMission(pos, out var loader);
+        return loader;
+    }
 
-        // First verify if target cell is loaded
-        var cellPos = pos.ToCellIndex();
-        if (cellPos.Item1 < 0 || cellPos.Item1 >= CellX || cellPos.Item2 < 0 || cellPos.Item2 >= CellY)
-            return null; // out of bounds
-        var cell = Cells[cellPos.Item1, cellPos.Item2];
-        cell.VerifyCellLoaded();
-        // Return value from the main paths dictionary
-        var pathsPos = pos.ToPathsIndex();
-        return PathBaiLoader.GetValueOrDefault(((uint)pathsPos.Item1, (uint)pathsPos.Item2));
+    // A missing file is a completed, empty block. A pending load is retried by the caller on its next tick.
+    internal bool TryGetAreaMission(Vector3 pos, out BaseBaiLoader loader)
+    {
+        loader = null;
+        if (!(pos.X >= 0 && pos.Y >= 0 && pos.X < CellX * WorldManager.CELL_SIZE && pos.Y < CellY * WorldManager.CELL_SIZE))
+            return true;
+        var zone = GetZoneKey(pos.X, pos.Y);
+        if (zone != 0 && ZoneBaiLoader.TryGetValue(zone, out loader)) return true;
+
+        var key = pos.ToPathsIndex();
+        lock (_areaLock)
+        {
+            if (_pathAreas.TryGetValue(key, out loader)) return loader != null;
+            if (!AreaLoadSlots.Wait(0)) return false;
+            _pathAreas.Add(key, null);
+        }
+        ThreadPool.QueueUserWorkItem(LoadPathArea, key, preferLocal: false);
+        return false;
+    }
+
+    private void LoadPathArea((int X, int Y) key)
+    {
+        var loader = new BaseBaiLoader(this);
+        try
+        {
+            loader.LoadAreaMission($"{key.X:000}_{key.Y:000}", 0, new Vector3(key.X * 256, key.Y * 256, 0));
+        }
+        catch (Exception ex)
+        {
+            Logger.Warn(ex, "Could not load area polygons for {0} block {1}", Name, key);
+        }
+        finally
+        {
+            lock (_areaLock)
+            {
+                _pathAreas[key] = loader;
+                _loadedPaths.Enqueue(key);
+                if (_loadedPaths.Count > MaxResidentPathAreas) _pathAreas.Remove(_loadedPaths.Dequeue());
+            }
+            AreaLoadSlots.Release();
+        }
     }
 }

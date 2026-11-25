@@ -12,7 +12,7 @@ using AAEmu.Game.Physics;
 
 using InstanceWorld = AAEmu.Game.Models.Game.World.World;
 
-using Jitter2.LinearMath;
+using AAEmu.Geometry;
 
 using Xunit;
 
@@ -53,10 +53,10 @@ public class AiGeodataManagerTests
     {
         var worldsField = typeof(WorldManager).GetField("_worlds", BindingFlags.Instance | BindingFlags.NonPublic);
         Assert.NotNull(worldsField);
-        var worlds = worldsField!.GetValue(WorldManager.Instance) as Dictionary<uint, InstanceWorld>;
+        var worlds = worldsField!.GetValue(WorldManager.Instance) as System.Collections.Concurrent.ConcurrentDictionary<uint, InstanceWorld>;
         if (worlds == null)
         {
-            worlds = new Dictionary<uint, InstanceWorld>();
+            worlds = new System.Collections.Concurrent.ConcurrentDictionary<uint, InstanceWorld>();
             worldsField.SetValue(WorldManager.Instance, worlds);
         }
         worlds[world.Id] = world;
@@ -70,16 +70,16 @@ public class AiGeodataManagerTests
     private static FakeStaticGeometryEntry CreateBoxWallEntry(float minX, float minY, float minZ, float maxX, float maxY, float maxZ)
     {
         return new FakeStaticGeometryEntry(
-            new JBoundingBox(new JVector(minX, minZ, minY), new JVector(maxX, maxZ, maxY)),
+            new GeometryBounds(new Vector3(minX, minZ, minY), new Vector3(maxX, maxZ, maxY)),
             [
-                new JTriangle(new JVector(minX, minZ, minY), new JVector(minX, maxZ, minY), new JVector(minX, minZ, maxY)),
-                new JTriangle(new JVector(minX, maxZ, minY), new JVector(minX, maxZ, maxY), new JVector(minX, minZ, maxY)),
-                new JTriangle(new JVector(maxX, minZ, minY), new JVector(maxX, minZ, maxY), new JVector(maxX, maxZ, minY)),
-                new JTriangle(new JVector(maxX, maxZ, minY), new JVector(maxX, minZ, maxY), new JVector(maxX, maxZ, maxY)),
-                new JTriangle(new JVector(minX, minZ, minY), new JVector(maxX, minZ, minY), new JVector(minX, maxZ, minY)),
-                new JTriangle(new JVector(maxX, minZ, minY), new JVector(maxX, maxZ, minY), new JVector(minX, maxZ, minY)),
-                new JTriangle(new JVector(minX, minZ, maxY), new JVector(minX, maxZ, maxY), new JVector(maxX, minZ, maxY)),
-                new JTriangle(new JVector(maxX, minZ, maxY), new JVector(minX, maxZ, maxY), new JVector(maxX, maxZ, maxY))
+                new CollisionTriangle(new Vector3(minX, minZ, minY), new Vector3(minX, maxZ, minY), new Vector3(minX, minZ, maxY)),
+                new CollisionTriangle(new Vector3(minX, maxZ, minY), new Vector3(minX, maxZ, maxY), new Vector3(minX, minZ, maxY)),
+                new CollisionTriangle(new Vector3(maxX, minZ, minY), new Vector3(maxX, minZ, maxY), new Vector3(maxX, maxZ, minY)),
+                new CollisionTriangle(new Vector3(maxX, maxZ, minY), new Vector3(maxX, minZ, maxY), new Vector3(maxX, maxZ, maxY)),
+                new CollisionTriangle(new Vector3(minX, minZ, minY), new Vector3(maxX, minZ, minY), new Vector3(minX, maxZ, minY)),
+                new CollisionTriangle(new Vector3(maxX, minZ, minY), new Vector3(maxX, maxZ, minY), new Vector3(minX, maxZ, minY)),
+                new CollisionTriangle(new Vector3(minX, minZ, maxY), new Vector3(minX, maxZ, maxY), new Vector3(maxX, minZ, maxY)),
+                new CollisionTriangle(new Vector3(maxX, minZ, maxY), new Vector3(minX, maxZ, maxY), new Vector3(maxX, maxZ, maxY))
             ]);
     }
 
@@ -183,6 +183,94 @@ public class AiGeodataManagerTests
     #region B — IsSegmentBlocked / CheckImpossibleWalk (Singleton + WorldManager)
 
     [Fact]
+    public void TwoDungeonCopiesShareLoadedVoxelGeometry()
+    {
+        var template = new WorldTemplate { Id = 31 };
+        var original = CreateWorldWithPhysics(template, 31);
+        AddStaticGeometryEntry(original.Physics.StaticGeometryIndex, 0, 0,
+            CreateBoxWallEntry(15, 1, 0, 16, 3, 4));
+        var copy = CreateWorldWithPhysics(template, 73);
+        Assert.True(copy.IsStaticCollisionSegmentBlocked(new(5, 2, 1), new(25, 2, 1), 1, out _));
+    }
+
+    [Fact]
+    public void ZoneBaiLoaderFollowsRegionOfPosition()
+    {
+        var template = new WorldTemplate { CellX = 1, CellY = 1, ZoneKeyByRegions = new uint[,] { { 51 }, { 52 } } };
+        template.ZoneBaiLoader.Add(51, new BaseBaiLoader(template));
+        var second = new BaseBaiLoader(template);
+        template.ZoneBaiLoader.Add(52, second);
+        Assert.Same(second, template.GetBaiByPos(new(70, 20, 1)));
+    }
+
+    [Fact]
+    public void MissingPathAreasAreCachedIndependentlyOfMissingTerrain()
+    {
+        var template = new WorldTemplate { Name = "missing_fixture", CellX = 1, CellY = 1 };
+        var pos = new Vector3(25, 50, 10);
+        Assert.True(SpinWait.SpinUntil(() => template.GetBaiByPos(pos) != null, TimeSpan.FromSeconds(5)));
+        var first = template.GetBaiByPos(pos);
+        Assert.Empty(first.AreasMissionReaders);
+        Assert.Same(first, template.GetBaiByPos(pos));
+    }
+
+    [Theory]
+    [InlineData(-4f, 0f)]
+    [InlineData(0f, 2f)]
+    public void WorldHeightQueriesAcceptZeroAndUndergroundFloors(float floorZ, float referenceZ)
+    {
+        var template = new WorldTemplate { Id = 9017 };
+        var world = CreateWorldWithPhysics(template, 9018);
+        var original = CreateWorldWithPhysics(new WorldTemplate { Id = 9019 }, 9019);
+        RegisterWorld(world);
+        RegisterWorld(original);
+        var zonesField = typeof(WorldManager).GetField("_worldIdByZoneId", BindingFlags.Instance | BindingFlags.NonPublic);
+        var zones = (Dictionary<uint, uint>)zonesField.GetValue(WorldManager.Instance) ?? [];
+        zonesField.SetValue(WorldManager.Instance, zones);
+        zones.Add(9020, world.Id);
+        try
+        {
+            world.HeightMaps = new ushort[5, 5];
+            world.HeightMaps[2, 2] = 100;
+            world.HeightMaxCoefficient = 1;
+            var floor = new FakeStaticGeometryEntry(new GeometryBounds(new(0, floorZ, 0), new(15, floorZ, 15)),
+                [new CollisionTriangle(new(0, floorZ, 0), new(15, floorZ, 0), new(0, floorZ, 15))]);
+            AddStaticGeometryEntry(world.Physics.StaticGeometryIndex, 0, 0, floor);
+            var unit = new AAEmu.Game.Models.Game.Units.BaseUnit();
+            unit.Transform.WorldId = world.Id;
+            unit.Transform.InstanceId = original.Id;
+            unit.Transform.Local.SetPosition(5, 5, referenceZ);
+            Assert.Equal(floorZ, WorldManager.Instance.GetHeight(unit.Transform));
+            Assert.Equal(floorZ, WorldManager.Instance.GetHeight(9020, 5, 5, referenceZ));
+        }
+        finally
+        {
+            zones.Remove(9020);
+            UnregisterWorld(world);
+            UnregisterWorld(original);
+        }
+    }
+
+    [Fact]
+    public void ForbiddenAreaOnIntermediateRegionStopsDungeonRoute()
+    {
+        var template = new WorldTemplate { CellX = 1, CellY = 1, ZoneKeyByRegions = new uint[,] { { 51 }, { 52 }, { 51 } } };
+        var intermediate = new BaseBaiLoader(template);
+        template.ZoneBaiLoader.Add(51, new BaseBaiLoader(template));
+        template.ZoneBaiLoader.Add(52, intermediate);
+        var reader = new AAEmu.Game.Models.CryEngine.Readers.AreasMissionReader(System.IO.Stream.Null, 52);
+        var shape = new AiShape(52) { Name = "wall", Points = [new(85, 0, 1), new(85, 40, 1), new(95, 40, 1), new(95, 0, 1)] };
+        reader.ForbiddenAreasList.Add(shape);
+        intermediate.AreasMissionReaders.Add(reader);
+        var world = new InstanceWorld { Template = template };
+        var hit = AiGeoDataManager.Instance.LinePassesThroughForbiddenArea(world, new(40, 20, 1), new(155, 20, 1), null, false,
+            out var encountered, out var point, out _);
+        Assert.True(hit);
+        Assert.Same(shape, encountered);
+        Assert.Equal(85, point.X, 3);
+    }
+
+    [Fact]
     public void CheckImpossibleWalk_RuntimeStaticWall_ReturnsTrue()
     {
         var template = new WorldTemplate
@@ -202,7 +290,7 @@ public class AiGeodataManagerTests
             AddStaticGeometryEntry(world.Physics.StaticGeometryIndex, 0, 0,
                 CreateBoxWallEntry(4.7f, 1.7f, 0f, 5.3f, 2.3f, 3f));
 
-            var blocked = AiGeoDataManager.Instance.CheckImpossibleWalk(new Vector3(5f, 2f, 1f));
+            var blocked = AiGeoDataManager.Instance.CheckImpossibleWalk(world, new Vector3(5f, 2f, 1f));
 
             // Without forbidden polygon areas registered, CheckImpossibleWalk only checks
             // the forbidden area polygon list which is empty here — static walls are checked
@@ -237,7 +325,7 @@ public class AiGeodataManagerTests
                 CreateBoxWallEntry(4.7f, 1.7f, 0f, 5.3f, 2.3f, 3f));
 
             // The segment from (4.0, 2.0) to (6.0, 2.0) passes through the wall at x~5.
-            var blocked = AiGeoDataManager.Instance.IsSegmentBlocked(
+            var blocked = AiGeoDataManager.Instance.IsSegmentBlocked(world,
                 new Vector3(4.0f, 2.0f, 1f),
                 new Vector3(6.0f, 2.0f, 1f));
 
@@ -270,7 +358,7 @@ public class AiGeodataManagerTests
                 CreateBoxWallEntry(4.7f, 1.7f, 0f, 5.3f, 2.3f, 3f));
 
             // The segment stays far away from the wall entirely
-            var blocked = AiGeoDataManager.Instance.IsSegmentBlocked(
+            var blocked = AiGeoDataManager.Instance.IsSegmentBlocked(world,
                 new Vector3(1.0f, 2.0f, 1f),
                 new Vector3(3.0f, 2.0f, 1f));
 
@@ -286,17 +374,17 @@ public class AiGeodataManagerTests
 
     private sealed class FakeStaticGeometryEntry : IStaticGeometryEntry
     {
-        private readonly List<JTriangle> _triangles;
+        private readonly List<CollisionTriangle> _triangles;
 
-        public FakeStaticGeometryEntry(JBoundingBox worldAabb, List<JTriangle> triangles)
+        public FakeStaticGeometryEntry(GeometryBounds worldAabb, List<CollisionTriangle> triangles)
         {
             WorldAabb = worldAabb;
             _triangles = triangles;
         }
 
-        public JBoundingBox WorldAabb { get; }
+        public GeometryBounds WorldAabb { get; }
 
-        public List<JTriangle> GetTransformedTriangles()
+        public List<CollisionTriangle> GetTransformedTriangles()
         {
             return _triangles;
         }

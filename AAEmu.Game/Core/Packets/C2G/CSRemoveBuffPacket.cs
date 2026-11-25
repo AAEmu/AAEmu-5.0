@@ -1,4 +1,4 @@
-﻿using AAEmu.Commons.Network;
+using AAEmu.Commons.Network;
 using AAEmu.Game.Core.Managers;
 using AAEmu.Game.Core.Network.Game;
 using AAEmu.Game.Models.Game.Skills;
@@ -49,7 +49,10 @@ public class CSRemoveBuffPacket : GamePacket
             if (buffEffect == null)
                 return false;
             if (buffEffect.Template.Kind == BuffKind.Good)
+            {
+                buffEffect.Events.UserCancelled(buffEffect, EventArgs.Empty);
                 buffEffect.Exit();
+            }
             return true;
         }
     }

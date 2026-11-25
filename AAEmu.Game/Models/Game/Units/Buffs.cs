@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -108,7 +108,10 @@ public class Buffs : IBuffs
     {
         lock (_lock)
         {
-            return _effects.FirstOrDefault(effect => effect.Index == index);
+            foreach (var effect in _effects)
+                if (effect.Index == index)
+                    return effect;
+            return null;
         }
     }
 
@@ -124,7 +127,10 @@ public class Buffs : IBuffs
     {
         lock (_lock)
         {
-            return _effects.Any(effect => effect?.Template.BuffId > 0 && effect.Template.BuffId == id);
+            foreach (var effect in _effects)
+                if (effect.Template.BuffId == id && id > 0)
+                    return true;
+            return false;
         }
     }
 
@@ -136,7 +142,10 @@ public class Buffs : IBuffs
 
         lock (_lock)
         {
-            return _effects.Any(effect => effect != null && buffs.Contains(effect.Template.BuffId));
+            foreach (var effect in _effects)
+                if (buffs.Contains(effect.Template.BuffId))
+                    return true;
+            return false;
         }
     }
 
@@ -144,7 +153,10 @@ public class Buffs : IBuffs
     {
         lock (_lock)
         {
-            return _effects.FirstOrDefault(effect => effect?.Template.BuffId > 0 && effect.Template.BuffId == id);
+            foreach (var effect in _effects)
+                if (effect.Template.BuffId == id && id > 0)
+                    return effect;
+            return null;
         }
     }
 
@@ -152,7 +164,11 @@ public class Buffs : IBuffs
     {
         lock (_lock)
         {
-            return _effects.Where(b => b.Template.RequireBuffId == buffId).ToList();
+            List<Buff> requiring = [];
+            foreach (var effect in _effects)
+                if (effect.Template.RequireBuffId == buffId)
+                    requiring.Add(effect);
+            return requiring;
         }
     }
 
@@ -169,11 +185,31 @@ public class Buffs : IBuffs
         }
     }
 
+    public void SetToleranceStep(int family, int step)
+    {
+        var now = DateTime.UtcNow;
+        lock (_lock)
+        {
+            foreach (var (id, counter) in _toleranceCounters)
+            {
+                var steps = counter.Tolerance.Steps;
+                if (family > 0 && id != (uint)family || steps == null || steps.Count == 0)
+                    continue;
+                counter.CurrentStep = steps[Math.Clamp(step, 0, steps.Count - 1)];
+                counter.LastStep = now;
+            }
+        }
+    }
+
     public int GetBuffCountById(uint buffId)
     {
         lock (_lock)
         {
-            return _effects.Count(effect => effect.Template.BuffId == buffId);
+            var count = 0;
+            foreach (var effect in _effects)
+                if (effect.Template.BuffId == buffId)
+                    count += Math.Max(1, effect.Stack);
+            return count;
         }
     }
 
@@ -203,6 +239,73 @@ public class Buffs : IBuffs
                 }
             }
         }
+    }
+
+    public void RefreshFormPassives()
+    {
+        lock (_lock)
+        {
+            foreach (var form in _effects.ToArray())
+                ApplyFormPassives(form);
+        }
+    }
+
+    private void ApplyFormPassives(Buff form)
+    {
+        var manager = SkillManager.Instance;
+        if (form.FormGrantOnly || form.IsEnded() || form.Owner is not Character owner ||
+            manager.GetFormPassives(form.Template.Id) is not { } passives)
+            return;
+
+        foreach (var id in passives)
+        {
+            var passive = manager.GetPassiveBuffTemplate(id);
+            if (passive == null)
+                continue;
+            var level = passive.AbilityId == AbilityType.General ? owner.Level :
+                owner.Abilities?.GetLearnedSpecialAbilityLevel(passive.AbilityId) ?? 0;
+            if (manager.GetBuffTemplate(passive.BuffId) is not { } template)
+                continue;
+            var current = GetEffectFromBuffId(template.Id);
+            if (level == 0 || level < passive.Level)
+            {
+                if (current?.GrantingForms?.Remove(form) == true && current.GrantingForms.Count == 0 && current.FormGrantOnly)
+                    current.Exit();
+                continue;
+            }
+            if (current != null)
+            {
+                (current.GrantingForms ??= []).Add(form);
+                if (current.FormGrantOnly && current.AbLevel != level)
+                {
+                    current.AbLevel = level;
+                    current.Template.ApplyBonuses(owner, current);
+                }
+                continue;
+            }
+            AddBuff(new Buff(owner, owner, new SkillCasterUnit(owner.ObjId), template, null, DateTime.UtcNow)
+            {
+                Passive = true, AbLevel = level, FormGrantOnly = true, GrantingForms = [form]
+            });
+        }
+    }
+
+    private void ReleaseFormPassives(Buff form)
+    {
+        if (SkillManager.Instance.GetFormPassives(form.Template.Id) == null)
+            return;
+        List<Buff> orphaned = null;
+        foreach (var effect in _effects)
+        {
+            if (effect.GrantingForms?.Remove(form) != true || effect.GrantingForms.Count != 0)
+                continue;
+            effect.GrantingForms = null;
+            if (effect.FormGrantOnly)
+                (orphaned ??= []).Add(effect);
+        }
+        if (orphaned != null)
+            foreach (var effect in orphaned)
+                effect.Exit();
     }
 
     public void AddBuff(uint buffId, BaseUnit caster)
@@ -237,9 +340,15 @@ public class Buffs : IBuffs
                 buff.Index = index;
 
             var buffIds = SkillManager.Instance.GetBuffTags(buff.Template.Id);
-            var buffTolerance = buffIds
-                .Select(buffId => BuffGameData.Instance.GetBuffToleranceForBuffTag(buffId))
-                .FirstOrDefault(t => t != null);
+            BuffTolerance buffTolerance = null;
+            foreach (var tag in buffIds)
+            {
+                var tolerance = BuffGameData.Instance.GetBuffToleranceForBuffTag(tag);
+                if (tolerance?.Steps is not { Count: > 0 })
+                    continue;
+                buffTolerance = tolerance;
+                break;
+            }
             if (buffTolerance != null && _toleranceCounters.ContainsKey(buffTolerance.Id) &&
                 !CheckBuff(buffTolerance.FinalStepBuffId))
             {
@@ -289,6 +398,8 @@ public class Buffs : IBuffs
                     buff.Duration = (int)(buff.Duration * ((100 - buffTolerance.CharacterTimeReduction) / 100.0));
             }
 
+            if (buff.Charge == 0)
+                buff.Charge = AAEmu.Commons.Utils.Rand.Next(buff.Template.InitMinCharge, buff.Template.InitMaxCharge);
             buff.BaseDuration = buff.Duration;
 
             if (forcedDuration != 0)
@@ -300,59 +411,72 @@ public class Buffs : IBuffs
                 buff.EndTime = buff.StartTime.AddMilliseconds(buff.Duration);
             }
 
+            var rule = buff.Template.StackRule;
+            var casterScoped = rule is BuffStackRule.Independent or BuffStackRule.Multiple or BuffStackRule.MultipleDecreaseOne;
             Buff last = null;
-            switch (buff.Template.StackRule)
+            var members = 0;
+            foreach (var existing in _effects)
             {
-                case BuffStackRule.Refresh:
-                    foreach (var e in new List<Buff>(_effects))
-                        if (e != null && e.InUse && e.Template.BuffId == buff.Template.BuffId)
-                            if (buff.GetTimeLeft() < e.GetTimeLeft())
-                                return;
-                            else
-                                last = e;
-                    break;
-                case BuffStackRule.ChargeRefresh:
-                    foreach (var e in new List<Buff>(_effects))
-                        if (e != null && e.InUse &&
-                            (e.Template.BuffId == buff.Template.BuffId ||
-                             (buff.Template.GroupId > 0 && e.Template.GroupId == buff.Template.GroupId)))
-                            if (buff.Charge < e.Charge)
-                                return;
-                            else
-                                last = e;
-                    break;
-                case BuffStackRule.Multiple:
-                    if (buff.Template.MaxStack > 0 && GetBuffCountById(buff.Template.BuffId) < buff.Template.MaxStack)
-                    {
-                        buff.Stack = GetBuffCountById(buff.Template.BuffId) + 1;
-                    }
+                if (!existing.InUse || existing.Template.BuffId != buff.Template.BuffId &&
+                    !(rule == BuffStackRule.ChargeRefresh && buff.Template.GroupId > 0 && existing.Template.GroupId == buff.Template.GroupId))
+                    continue;
+                if (casterScoped && !existing.HasSameSource(buff))
+                    continue;
+                ++members;
+                if (last == null || existing.GetTimeLeft() < last.GetTimeLeft())
+                    last = existing;
+            }
 
-                    goto default;
-                case BuffStackRule.Extend:
-                    if (buff.Template.MaxStack > 0 && GetBuffCountById(buff.Template.BuffId) >= buff.Template.MaxStack)
+            if (last != null)
+            {
+                // An aura can release only a grant it created. Let an existing cast run to completion.
+                if (buff.OriginAura != null)
+                    return;
+                if (last.FormGrantOnly && buff.Passive && !buff.FormGrantOnly)
+                {
+                    last.FormGrantOnly = false;
+                    return;
+                }
+                if (rule == BuffStackRule.MultipleDecreaseOne && (buff.Template.MaxStack <= 0 || members < buff.Template.MaxStack))
+                {
+                    if (buff.Template.TransformBuffId != 0 && members + 1 == buff.Template.MaxStack &&
+                        SkillManager.Instance.GetBuffTemplate(buff.Template.TransformBuffId) is { } transformed)
                     {
-                        foreach (var e in new List<Buff>(_effects))
-                        {
-                            if (e != null && e.InUse && e.Template.BuffId == buff.Template.BuffId)
-                            {
-                                last = e;
-                            }
-                        }
+                        var family = new List<Buff>();
+                        foreach (var member in _effects)
+                            if (member.Template.Id == buff.Template.Id && member.HasSameSource(buff))
+                                family.Add(member);
+                        foreach (var member in family)
+                            member.Exit();
+                        AddBuff(new Buff(owner, buff.Caster, buff.SkillCaster, transformed, buff.Skill, DateTime.UtcNow));
+                        return;
                     }
-                    break;
-                case BuffStackRule.ChargeExtend:
-                case BuffStackRule.Independent:
-                default:
-                    if (buff.Template.MaxStack > 0 && GetBuffCountById(buff.Template.BuffId) >= buff.Template.MaxStack)
-                        foreach (var e in new List<Buff>(_effects))
-                            if (e != null)
-                            {
-                                if (e.InUse && e.Template.BuffId == buff.Template.BuffId)
-                                    if (e.GetTimeLeft() < buff.GetTimeLeft())
-                                        last = e;
-                            }
-
-                    break;
+                    last = null;
+                }
+                else if (rule is BuffStackRule.Multiple or BuffStackRule.Independent && last.Stack < buff.Template.MaxStack)
+                {
+                    ++last.Stack;
+                    if (last.Stack == buff.Template.MaxStack && buff.Template.TransformBuffId != 0 &&
+                        SkillManager.Instance.GetBuffTemplate(buff.Template.TransformBuffId) is { } transformed)
+                    {
+                        last.Exit();
+                        AddBuff(new Buff(owner, buff.Caster, buff.SkillCaster, transformed, buff.Skill, DateTime.UtcNow));
+                    }
+                    else
+                        last.NotifyStackChanged();
+                    return;
+                }
+                else if (rule == BuffStackRule.ChargeExtend)
+                {
+                    var sum = (long)last.Charge + buff.Charge;
+                    last.Charge = (int)Math.Clamp(sum, 0, buff.Template.MaxCharge > 0 ? buff.Template.MaxCharge : int.MaxValue);
+                    last.NotifyStackChanged();
+                    return;
+                }
+                else if (rule == BuffStackRule.ChargeRefresh && buff.Charge < last.Charge ||
+                         rule == BuffStackRule.Refresh && buff.GetTimeLeft() < last.GetTimeLeft() ||
+                         last.Duration == 0 && buff.Duration == 0 && rule != BuffStackRule.ChargeRefresh)
+                    return;
             }
 
             if (last != null)
@@ -362,6 +486,7 @@ public class Buffs : IBuffs
             else
             {
                 _effects.Add(buff);
+                buff.SyncSourceDeathSubscription();
                 buff.Triggers.SubscribeEvents();
                 buff.Events.OnBuffStarted(buff, new OnBuffStartedArgs());
 
@@ -390,7 +515,8 @@ public class Buffs : IBuffs
                         owner.InterruptSkills();
                 }
 
-                if (buff.Duration > 0 || buff.Template.TickEffects.Count > 0)
+                if (buff.Duration > 0 || buff.Template.TickEffects.Count > 0 || buff.Template.HasAura ||
+                    buff.Template.Tick > 0 && (buff.Template.TickManaCost > 0 || buff.Template.TickLevelManaCost > 0))
                     buff.SetInUse(true, false);
                 else
                 {
@@ -398,6 +524,8 @@ public class Buffs : IBuffs
                     buff.State = EffectState.Acting;
                     buff.Template.Start(buff.Caster, owner, buff); // TODO поменять на target
                 }
+
+                ApplyFormPassives(buff);
 
                 // If Owner has buffs that prevent it from doing combat, then remove the aggro for it
                 if (buffIds.Contains((uint)TagsEnum.NoFight) || buffIds.Contains((uint)TagsEnum.Returning))
@@ -418,21 +546,30 @@ public class Buffs : IBuffs
 
     public void RemoveEffect(Buff buff)
     {
+        if (buff == null || !ReferenceEquals(buff.Owner, GetOwner()))
+            return;
+        if (!buff.IsEnded())
+        {
+            buff.Exit();
+            return;
+        }
+
         lock (_lock)
         {
             var own = GetOwner();
-            if (own == null)
+            if (own == null || !_effects.Remove(buff))
                 return;
-
-            if (buff == null || _effects?.Contains(buff) != true)
-                return;
-
-            buff.SetInUse(false, false);
-            _effects.Remove(buff);
             own.SkillModifiersCache.RemoveModifiers(buff.Template.BuffId);
             own.BuffModifiersCache.RemoveModifiers(buff.Template.BuffId);
             own.CombatBuffs.RemoveCombatBuff(buff.Template.BuffId);
-            //effect.Triggers.UnsubscribeEvents();
+            ReleaseFormPassives(buff);
+            if (buff.GrantingForms != null)
+            {
+                foreach (var form in buff.GrantingForms)
+                    if (!form.IsEnded())
+                        ApplyFormPassives(form);
+                buff.GrantingForms = null;
+            }
 
             if (buff.Template.Gliding)
                 TriggerRemoveOn(BuffRemoveOn.Land);
@@ -441,86 +578,14 @@ public class Buffs : IBuffs
 
     public void RemoveEffect(uint templateId, uint skillId)
     {
-        var own = GetOwner();
-        if (own == null)
-            return;
-
-        lock (_lock)
-        {
-            if (_effects != null)
-            {
-                foreach (var e in _effects.ToList())
-                {
-                    if (e != null && e.Template.Id == templateId && e.Skill.Template.Id == skillId)
-                    {
-                        e.Template.Dispel(e.Caster, e.Owner, e);
-                        _effects.Remove(e);
-                        e.SetInUse(false, false);
-                        own.SkillModifiersCache.RemoveModifiers(e.Template.BuffId);
-                        own.BuffModifiersCache.RemoveModifiers(e.Template.BuffId);
-                        own.CombatBuffs.RemoveCombatBuff(e.Template.BuffId);
-                        //e.Triggers.UnsubscribeEvents();
-                    }
-                }
-            }
-        }
+        foreach (var buff in GetEffectsCopy())
+            if (buff.Template.Id == templateId && buff.Skill?.Template.Id == skillId)
+                buff.Exit();
     }
 
-    public void RemoveEffect(uint index)
-    {
-        var own = GetOwner();
-        if (own == null)
-            return;
+    public void RemoveEffect(uint index) => GetEffectByIndex(index)?.Exit();
 
-        lock (_lock)
-        {
-            if (_effects != null)
-            {
-                foreach (var e in _effects.ToList())
-                {
-                    if (e != null && e.Index == index)
-                    {
-                        e.Template.Dispel(e.Caster, e.Owner, e);
-                        _effects.Remove(e);
-                        e.SetInUse(false, false);
-                        own.SkillModifiersCache.RemoveModifiers(e.Template.BuffId);
-                        own.BuffModifiersCache.RemoveModifiers(e.Template.BuffId);
-                        own.CombatBuffs.RemoveCombatBuff(e.Template.BuffId);
-                        //e.Triggers.UnsubscribeEvents();
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    public void RemoveBuff(uint buffId)
-    {
-        var own = GetOwner();
-        if (own == null)
-            return;
-
-        if (_effects == null)
-            return;
-
-        lock (_lock)
-        {
-            foreach (var e in _effects.ToList())
-            {
-                if (e != null && e.Template.BuffId == buffId)
-                {
-                    e.Template.Dispel(e.Caster, e.Owner, e);
-                    _effects.Remove(e);
-                    e.SetInUse(false, false);
-                    own.SkillModifiersCache.RemoveModifiers(e.Template.BuffId);
-                    own.BuffModifiersCache.RemoveModifiers(e.Template.BuffId);
-                    own.CombatBuffs.RemoveCombatBuff(e.Template.BuffId);
-                    //e.Triggers.UnsubscribeEvents();
-                    break;
-                }
-            }
-        }
-    }
+    public void RemoveBuff(uint buffId) => GetEffectFromBuffId(buffId)?.Exit();
 
     public void RemoveBuffs(BuffKind kind, int count, uint buffTagId = 0)
     {
@@ -757,6 +822,26 @@ public class Buffs : IBuffs
         }
 
         return effects.Where(e => e.Template.DamageAbsorptionTypeId > 0);
+    }
+
+    public (bool Frozen, bool DriveBlocked, bool TurnBlocked) GetShipControlRestrictions()
+    {
+        var driveBlocked = false;
+        var turnBlocked = false;
+        lock (_lock)
+        {
+            foreach (var effect in _effects)
+            {
+                if (effect?.Template is not { } template)
+                    continue;
+                if (template.FreezeShip)
+                    return (true, true, true);
+                var incapacitated = template.Stun || template.Sleep;
+                driveBlocked |= incapacitated || template.Root;
+                turnBlocked |= incapacitated || template.Psychokinesis;
+            }
+        }
+        return (false, driveBlocked, turnBlocked);
     }
 
     public bool HasEffectsMatchingCondition(Func<Buff, bool> predicate)

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
@@ -31,9 +31,10 @@ public class Transform : IDisposable
     private uint _zoneId = 0;
     private PositionAndRotation _localPosRot;
     private Transform _parentTransform;
-    private List<Transform> _children;
+    private readonly object _attachmentLock = new();
+    private volatile List<Transform> _children;
     private Transform _stickyParentTransform;
-    private List<Transform> _stickyChildren;
+    private volatile List<Transform> _stickyChildren;
     private Vector3 _lastFinalizePos; // Might use this later for cheat detection or delta movement
     private DateTime _lastFinalizeTime;
     private float _skipCheckTime;
@@ -47,7 +48,7 @@ public class Transform : IDisposable
     /// <summary>
     /// List of Child Transforms of this Transform
     /// </summary>
-    public List<Transform> Children { get => _children; }
+    public IReadOnlyList<Transform> Children { get => _children; }
     public Transform StickyParent { get => _stickyParentTransform; set => SetStickyParent(value); }
     /// <summary>
     /// List of Transforms that are linked to this object, but aren't direct children.
@@ -55,7 +56,7 @@ public class Transform : IDisposable
     /// Used for ladders on ships for example, only updates children if FinalizeTransform() is called
     /// FinalizeTransform takes the delta from previous call to calculate the delta movement
     /// </summary>
-    public List<Transform> StickyChildren { get => _stickyChildren; }
+    public IReadOnlyList<Transform> StickyChildren { get => _stickyChildren; }
     /// <summary>
     /// The GameObject this Transform is attached to
     /// </summary>
@@ -260,11 +261,15 @@ public class Transform : IDisposable
     public void DetachAll(bool keepStickyParent = false)
     {
         Parent = null;
-        for (var i = Children.Count - 1; i >= 0; i--)
-            Children[i].Parent = null;
+        var children = _children;
+        for (var i = children.Count - 1; i >= 0; i--)
+            children[i].Parent = null;
         if (!keepStickyParent)
-            for (var i = _stickyChildren.Count - 1; i >= 0; i--)
-                _stickyChildren[i].StickyParent = null;
+        {
+            var sticky = _stickyChildren;
+            for (var i = sticky.Count - 1; i >= 0; i--)
+                sticky[i].StickyParent = null;
+        }
     }
 
     /// <summary>
@@ -350,25 +355,35 @@ public class Transform : IDisposable
         }
     }
 
+    internal void CopyRidersTo(List<Transform> destination)
+    {
+        destination.AddRange(_children);
+        destination.AddRange(_stickyChildren);
+    }
+
     private void InternalAttachChild(Transform child)
     {
-        if (!_children.Contains(child))
+        lock (_attachmentLock)
         {
-            _children.Add(child);
-
-            if (child.GameObject != null)
-                child.GameObject.ParentObj = this.GameObject;
+            if (_children.Contains(child)) return;
+            _children = [.. _children, child];
         }
+        if (child.GameObject != null)
+            child.GameObject.ParentObj = GameObject;
     }
 
     private void InternalDetachChild(Transform child)
     {
-        if (_children.Contains(child))
+        lock (_attachmentLock)
         {
-            _children.Remove(child);
-            if (child.GameObject != null)
-                child.GameObject.ParentObj = null;
+            var index = _children.IndexOf(child);
+            if (index < 0) return;
+            var next = new List<Transform>(_children);
+            next.RemoveAt(index);
+            _children = next;
         }
+        if (child.GameObject != null)
+            child.GameObject.ParentObj = null;
     }
 
     /// <summary>
@@ -441,11 +456,12 @@ public class Transform : IDisposable
         //}
 
         // TODO: Check if/make sure rotations are taken into account
-        if (_stickyChildren.Count > 0)
+        var stickyChildren = _stickyChildren;
+        if (stickyChildren.Count > 0)
         {
-            for (var i = _stickyChildren.Count - 1; i >= 0; i--)
+            for (var i = stickyChildren.Count - 1; i >= 0; i--)
             {
-                var stickyChild = _stickyChildren[i];
+                var stickyChild = stickyChildren[i];
                 if (stickyChild == null)
                     continue;
 
@@ -528,9 +544,10 @@ public class Transform : IDisposable
 
         if (includeChildren)
         {
-            for (var i = _children.Count - 1; i >= 0; i--)
+            var children = _children;
+            for (var i = children.Count - 1; i >= 0; i--)
             {
-                var child = _children[i];
+                var child = children[i];
                 if (child != null)
                     child.FinalizeTransform(includeChildren);
             }
@@ -620,13 +637,13 @@ public class Transform : IDisposable
         // Null-check
         if ((stickyChild == null) || (stickyChild.GameObject == null))
             return false;
-        // Check if already there
-        if (StickyChildren.Contains(stickyChild))
+        if (stickyChild.WorldId != WorldId || stickyChild.InstanceId != InstanceId)
             return false;
-        // Check if in the same world
-        if ((stickyChild.WorldId != this.WorldId) || (stickyChild.InstanceId != this.InstanceId))
-            return false;
-        StickyChildren.Add(stickyChild);
+        lock (_attachmentLock)
+        {
+            if (_stickyChildren.Contains(stickyChild)) return false;
+            _stickyChildren = [.. _stickyChildren, stickyChild];
+        }
         stickyChild._stickyParentTransform = this;
         return true;
     }
@@ -637,8 +654,14 @@ public class Transform : IDisposable
     /// <param name="stickyChild"></param>
     public void DetachStickyTransform(Transform stickyChild)
     {
-        if (StickyChildren.Contains(stickyChild))
-            _stickyChildren.Remove(stickyChild);
+        lock (_attachmentLock)
+        {
+            var index = _stickyChildren.IndexOf(stickyChild);
+            if (index < 0) return;
+            var next = new List<Transform>(_stickyChildren);
+            next.RemoveAt(index);
+            _stickyChildren = next;
+        }
         stickyChild._stickyParentTransform = null;
     }
 

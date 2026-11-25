@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -35,7 +35,7 @@ public partial class QuestManager : Singleton<QuestManager>, IQuestManager
     /// ComponentId, Template
     /// </summary>
     private readonly Dictionary<uint, List<QuestActTemplate>> _actsByComponent = new();
-    private readonly Dictionary<uint, QuestActTemplate> _actsBaseByActId = new();
+    private readonly Dictionary<(string Type, uint DetailId), QuestActTemplate> _baseByDetail = [];
 
     /// <summary>
     /// DetailType, DetailId, Template
@@ -238,7 +238,7 @@ public partial class QuestManager : Singleton<QuestManager>, IQuestManager
             return;
 
         foreach (var type in Helpers.GetTypesInNamespace(Assembly.GetAssembly(typeof(QuestManager)), "AAEmu.Game.Models.Game.Quests.Acts"))
-            if (type.BaseType == typeof(QuestActTemplate))
+            if (!type.IsAbstract && typeof(QuestActTemplate).IsAssignableFrom(type))
                 _actTemplatesByDetailType.Add(type.Name, new Dictionary<uint, QuestActTemplate>());
 
         Logger.Info("Loading quests...");
@@ -251,6 +251,7 @@ public partial class QuestManager : Singleton<QuestManager>, IQuestManager
             LoadBaseQuestActs(connection);
 
             LoadDetailQuestActTemplates(connection);
+            LoadAdditionalQuestActs(connection);
             LoadQuestItemGroups(connection);
             LoadQuestMonsterNpcs(connection);
 
@@ -411,7 +412,7 @@ public partial class QuestManager : Singleton<QuestManager>, IQuestManager
             // questComponentTemplate.ActTemplates.Add(template);
 
             // Add to Base Act Cache 
-            _actsBaseByActId.Add(template.ActId, template);
+            _baseByDetail.TryAdd((template.DetailType, template.DetailId), template);
         }
     }
 
@@ -524,7 +525,7 @@ public partial class QuestManager : Singleton<QuestManager>, IQuestManager
     private void AddActTemplate(QuestActTemplate template)
     {
         var detailType = template.GetType().Name;
-        var baseAct = _actsBaseByActId.Values.FirstOrDefault(x => (x.DetailId == template.DetailId) && (x.DetailType == detailType));
+        var baseAct = _baseByDetail.GetValueOrDefault((detailType, template.DetailId));
         template.ActId = baseAct?.ActId ?? 0;
         template.ParentComponent.ActTemplates.Add(template);
         _actTemplatesByDetailType[detailType].Add(template.DetailId, template);
@@ -1325,6 +1326,20 @@ public partial class QuestManager : Singleton<QuestManager>, IQuestManager
             }
         }
 
+        var doodadGroups = new Dictionary<uint, HashSet<uint>>();
+        using (var command = connection.CreateCommand())
+        {
+            command.CommandText = "SELECT quest_doodad_group_id, doodad_id FROM quest_doodads";
+            using var reader = new SQLiteWrapperReader(command.ExecuteReader());
+            while (reader.Read())
+            {
+                var group = reader.GetUInt32("quest_doodad_group_id");
+                if (!doodadGroups.TryGetValue(group, out var members))
+                    doodadGroups.Add(group, members = []);
+                members.Add(reader.GetUInt32("doodad_id"));
+            }
+        }
+
         using (var command = connection.CreateCommand())
         {
             command.CommandText = "SELECT * FROM quest_act_obj_interactions";
@@ -1342,6 +1357,7 @@ public partial class QuestManager : Singleton<QuestManager>, IQuestManager
                     template.WorldInteractionId = (WorldInteractionType)reader.GetInt32("wi_id");
                     template.Count = reader.GetInt32("count");
                     template.DoodadId = reader.GetUInt32("doodad_id", 0);
+                    template.DoodadGroup = doodadGroups.GetValueOrDefault(reader.GetUInt32("quest_doodad_group_id", 0));
                     template.UseAlias = reader.GetBoolean("use_alias", true);
                     template.TeamShare = reader.GetBoolean("team_share", true);
                     template.HighlightDoodadId = reader.GetUInt32("highlight_doodad_id", 0);
@@ -2051,13 +2067,8 @@ public partial class QuestManager : Singleton<QuestManager>, IQuestManager
     /// <returns></returns>
     private QuestComponentTemplate GetComponentByActTemplate(string actDetailType, uint actTemplateId)
     {
-        foreach (var (baseActId, baseActTemplate) in _actsBaseByActId)
-        {
-            if ((baseActTemplate.DetailType == actDetailType) && (baseActTemplate.DetailId == actTemplateId))
-            {
-                return baseActTemplate.ParentComponent;
-            }
-        }
+        if (_baseByDetail.TryGetValue((actDetailType, actTemplateId), out var act))
+            return act.ParentComponent;
 
         Logger.Trace($"GetComponentByActTemplate no Component found that holds {actDetailType} {actTemplateId}");
         return null;

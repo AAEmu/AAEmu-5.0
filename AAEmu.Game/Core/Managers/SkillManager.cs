@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -37,7 +37,7 @@ public class SkillManager : Singleton<SkillManager>, ISkillManager
     private List<uint> _commonSkills;
     private Dictionary<AbilityType, List<SkillTemplate>> _startAbilitySkills;
     private Dictionary<uint, PassiveBuffTemplate> _passiveBuffs;
-    private Dictionary<int, BuffPassiveBuffTemplate> _buffPassiveBuffs;
+    private Dictionary<uint, List<uint>> _buffPassiveBuffs;
     private Dictionary<uint, EffectType> _types;
     private Dictionary<string, Dictionary<uint, EffectTemplate>> _effects;
     private Dictionary<uint, BuffTemplate> _buffs;
@@ -52,7 +52,8 @@ public class SkillManager : Singleton<SkillManager>, ISkillManager
     private Dictionary<uint, SkillProduct> _skillProducts;
     private DynamicEffects _dynamicEffects;
     private Dictionary<uint, HeirSkillTemplate> _heirSkills = new();
-    private Dictionary<uint, HeirSkillDetailTemplate> _heirSkillDetails = new();
+    private readonly Dictionary<uint, HeirSkillDetailTemplate> _heirSkillDetails = new();
+    private readonly Dictionary<uint, HeirSkillDetailTemplate> _heirDetailsBySkill = new();
 
     // private HashSet<ushort> _skillIds = new();
     // private ushort _skillIdIndex = 1;
@@ -210,6 +211,8 @@ public class SkillManager : Singleton<SkillManager>, ISkillManager
         return [];
     }
 
+    internal List<uint> GetFormPassives(uint buffId) => _buffPassiveBuffs?.GetValueOrDefault(buffId);
+
     public PassiveBuffTemplate GetPassiveBuffTemplate(uint id)
     {
         return _passiveBuffs.GetValueOrDefault(id);
@@ -297,7 +300,7 @@ public class SkillManager : Singleton<SkillManager>, ISkillManager
         _commonSkills = [];
         _startAbilitySkills = new Dictionary<AbilityType, List<SkillTemplate>>();
         _passiveBuffs = new Dictionary<uint, PassiveBuffTemplate>();
-        _buffPassiveBuffs = new Dictionary<int, BuffPassiveBuffTemplate>();
+        _buffPassiveBuffs = new Dictionary<uint, List<uint>>();
         _types = new Dictionary<uint, EffectType>();
         _effects = new Dictionary<string, Dictionary<uint, EffectTemplate>>();
         _dynamicEffects = new DynamicEffects();
@@ -551,6 +554,7 @@ public class SkillManager : Singleton<SkillManager>, ISkillManager
                         template.TargetSelectionId = reader.GetInt32("target_selection_id");
                         template.TargetTypeId = reader.GetInt32("target_type_id");
                         template.ThirdCooldownTagId = reader.GetInt32("third_cooldown_tag_id");
+                        template.CooldownTags = SkillCooldownGateRules.CooldownTags(template.CooldownTagId, template.SecondCooldownTagId, template.ThirdCooldownTagId);
                         template.TubeInstrumentFireAnimId = reader.GetInt32("tube_instrument_fire_anim_id");
                         template.TubeInstrumentStartAnimId = reader.GetInt32("tube_instrument_start_anim_id");
                         template.TwohandFireAnimId = reader.GetInt32("twohand_fire_anim_id");
@@ -609,6 +613,7 @@ public class SkillManager : Singleton<SkillManager>, ISkillManager
                         template.SkillId = reader.GetUInt32("skill_id");
 
                         _heirSkillDetails.Add(template.Id, template);
+                        _heirDetailsBySkill.Add(template.SkillId, template);
                     }
                 }
             }
@@ -714,13 +719,10 @@ public class SkillManager : Singleton<SkillManager>, ISkillManager
                 {
                     while (reader.Read())
                     {
-                        var template = new BuffPassiveBuffTemplate
-                        {
-                            Id = reader.GetInt32("id"),
-                            BuffId = reader.GetInt32("buff_id"),
-                            PassiveBuffId = reader.GetInt32("passive_buff_id")
-                        };
-                        _buffPassiveBuffs.Add(template.Id, template);
+                        var form = reader.GetUInt32("buff_id");
+                        if (!_buffPassiveBuffs.TryGetValue(form, out var passives))
+                            _buffPassiveBuffs.Add(form, passives = []);
+                        passives.Add(reader.GetUInt32("passive_buff_id"));
                     }
                 }
             }
@@ -755,6 +757,8 @@ public class SkillManager : Singleton<SkillManager>, ISkillManager
                         template.DamageAbsorptionTypeId = reader.GetUInt32("damage_absorption_type_id");
                         template.DamageAbsorptionPerHit = reader.GetInt32("damage_absorption_per_hit");
                         template.AuraRadius = reader.GetInt32("aura_radius");
+                        template.AuraMaxCount = reader.GetInt32("aura_max_count", 0);
+                        template.TickAreaMaxCount = reader.GetInt32("tick_area_max_count", 0);
                         template.ManaShieldRatio = reader.GetInt32("mana_shield_ratio");
                         template.FrameHold = reader.GetBoolean("framehold", true);
                         template.Ragdoll = reader.GetBoolean("ragdoll", true);
@@ -2131,7 +2135,7 @@ public class SkillManager : Singleton<SkillManager>, ISkillManager
                         trigger.CheckTagSrcInOwner = reader.GetBoolean("check_tag_src_in_owner", true);
                         trigger.CheckTagSrcInSource = reader.GetBoolean("check_tag_src_in_source", true);
                         trigger.CheckTagSrcInTarget = reader.GetBoolean("check_tag_src_in_target", true);
-                        trigger.DelayTime = reader.GetUInt32("delay_time", 0);
+                        trigger.DelayTime = reader.GetInt32("delay_time", 0);
                         trigger.Effect = GetEffectTemplate(reader.GetUInt32("effect_id"));
                         trigger.Kind = (BuffEventTriggerKind)reader.GetUInt16("event_id");
                         trigger.OwnerBuffTagId = reader.GetUInt32("owner_buff_tag_id", 0);
@@ -2321,7 +2325,7 @@ public class SkillManager : Singleton<SkillManager>, ISkillManager
     /// <returns>HeirSkillId or null if not found</returns>
     public uint? GetHeirSkillIdByDetailSkillId(uint skillId)
     {
-        var detail = _heirSkillDetails.Values.FirstOrDefault(d => d.SkillId == skillId);
+        var detail = GetHeirSkillDetail(skillId);
         return detail?.HeirSkillId;
     }
 
@@ -2370,11 +2374,14 @@ public class SkillManager : Singleton<SkillManager>, ISkillManager
     /// <returns>HeirSkillDetailTemplate or null if not found</returns>
     public HeirSkillDetailTemplate GetHeirSkillDetail(uint skillId)
     {
-        return _heirSkillDetails.Values.FirstOrDefault(d => d.SkillId == skillId);
+        return _heirDetailsBySkill.GetValueOrDefault(skillId);
     }
 
     public List<HeirSkillDetailTemplate> GetHeirSkillsDetail(uint heirSkillId)
     {
-        return [_heirSkillDetails.Values.FirstOrDefault(d => d.HeirSkillId == heirSkillId)];
+        var details = new List<HeirSkillDetailTemplate>();
+        foreach (var entry in _heirSkillDetails.Values)
+            if (entry.HeirSkillId == heirSkillId) details.Add(entry);
+        return details;
     }
 }

@@ -8,6 +8,7 @@ using AAEmu.Game.Models.Game.Char;
 using AAEmu.Game.Models.Game.Faction;
 using AAEmu.Game.Models.Game.Items;
 using AAEmu.Game.Models.Game.Items.Templates;
+using AAEmu.Game.Models.Game.Skills.Plots.Tree;
 using AAEmu.Game.Models.Game.Units;
 using AAEmu.Game.Models.StaticValues;
 using AAEmu.Game.Utils;
@@ -40,8 +41,9 @@ public class PlotCondition
     /// <param name="targetCaster"></param>
     /// <param name="skillObject"></param>
     /// <param name="skill"></param>
+    /// <param name="targetInfo"></param>
     /// <returns></returns>
-    public bool Check(BaseUnit caster, SkillCaster casterCaster, BaseUnit target, SkillCastTarget targetCaster, SkillObject skillObject, Skill skill)
+    public bool Check(BaseUnit caster, SkillCaster casterCaster, BaseUnit target, SkillCastTarget targetCaster, SkillObject skillObject, Skill skill, PlotTargetInfo targetInfo = null)
     {
         var res = Kind switch
         {
@@ -52,7 +54,7 @@ public class PlotCondition
             PlotConditionType.WeaponEquipStatus => ConditionWeaponEquipStatus(caster, casterCaster, target, targetCaster, skillObject, Param1, Param2, Param3, Param4),
             PlotConditionType.Chance => ConditionChance(caster, casterCaster, target, targetCaster, skillObject, Param1, Param2, Param3, Param4),
             PlotConditionType.Dead => ConditionDead(caster, casterCaster, target, targetCaster, skillObject, Param1, Param2, Param3, Param4),
-            PlotConditionType.CombatDiceResult => ConditionCombatDiceResult(caster, casterCaster, target, targetCaster, skillObject, Param1, Param2, Param3, Param4, skill), // Every CombatDiceResult is a NotCondition -> false makes it true.
+            PlotConditionType.CombatDiceResult => ConditionCombatDiceResult(caster, target, skill, targetInfo),
             PlotConditionType.InstrumentType => ConditionInstrumentType(caster, casterCaster, target, targetCaster, skillObject, Param1, Param2, Param3, Param4),
             PlotConditionType.Range => ConditionRange(caster, casterCaster, target, targetCaster, skillObject, Param1, Param2, Param3, Param4),
             PlotConditionType.Variable => ConditionVariable(caster, casterCaster, target, targetCaster, skillObject, Param1, Param2, Param3, Param4),
@@ -167,41 +169,18 @@ public class PlotCondition
         return false;
     }
 
-    // 9
-    private static bool ConditionCombatDiceResult(BaseUnit caster, SkillCaster casterCaster, BaseUnit target, SkillCastTarget targetCaster, SkillObject skillObject, int expectedResult, int unused2, int unused3, int unused4, Skill skill)
+    private bool ConditionCombatDiceResult(BaseUnit caster, BaseUnit target, Skill skill, PlotTargetInfo targetInfo)
     {
-        if (target is Unit targetUnit)
+        if (targetInfo == null || caster is not Unit || target is not Unit)
+            return false;
+
+        if (!targetInfo.TryGetCombatHit(caster, target, out var hit) && skill != null)
         {
-            if (!skill.HitTypes.TryGetValue(targetUnit.ObjId, out var hitType))
-            {
-                hitType = skill.RollCombatDice(caster, targetUnit);
-                skill.HitTypes[targetUnit.ObjId] = hitType;
-            }
-
-            var missed = skill.SkillMissed(targetUnit.ObjId);
-            Logger.Debug(
-                "PlotConditionCombatDiceResult Params : Expected: {0} | HitType: {1} ({2}) | Missed: {3}",
-                expectedResult,
-                hitType,
-                (int)hitType,
-                missed);
-
-            return expectedResult switch
-            {
-                51 => !missed,
-                204 => missed,
-                _ => hitType == SkillHitType.MeleeDodge
-                    || hitType == SkillHitType.MeleeParry
-                    || hitType == SkillHitType.MeleeBlock
-                    || hitType == SkillHitType.MeleeMiss
-                    || hitType == SkillHitType.RangedDodge
-                    || hitType == SkillHitType.RangedParry
-                    || hitType == SkillHitType.RangedBlock
-                    || hitType == SkillHitType.RangedMiss
-                    || hitType == SkillHitType.Immune
-            };
+            // Some plots start with a result condition without an authored roll or damage event.
+            hit = skill.RollCombatDice(caster, target);
+            targetInfo.SetCombatHit(caster, target, hit, prepared: CombatDiceResults.PreventsHit(hit));
         }
-        return true; // Almost Every CombatDiceResult is a NotCondition -> false makes it true.
+        return CombatDiceResults.MatchesMask(hit, Param1);
     }
 
     // 10

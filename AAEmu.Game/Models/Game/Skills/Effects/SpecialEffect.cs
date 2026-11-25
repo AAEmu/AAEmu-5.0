@@ -1,5 +1,6 @@
-﻿using System;
-using System.Threading;
+using System;
+using AAEmu.Game.Core.Managers;
+using AAEmu.Game.Models.Tasks.Skills;
 
 using AAEmu.Game.Core.Packets;
 using AAEmu.Game.Models.Game.Skills.Templates;
@@ -39,17 +40,15 @@ public class SpecialEffect : EffectTemplate
         }
 
         var action = (SpecialEffectAction)Activator.CreateInstance(classType);
+        void ExecuteAction() => action.Execute(caster, casterObj, target, targetObj, castObj, source.Skill, skillObject,
+            time, Value1, Value2, Value3, Value4, Value5, Value6, Value7);
+
+        ExecuteAction();
         if (source.Skill?.Template.EffectRepeatCount > 1)
         {
-            for (var i = 0; i < source.Skill.Template.EffectRepeatCount; i++)
-            {
-                action?.Execute(caster, casterObj, target, targetObj, castObj, source.Skill, skillObject, time, Value1, Value2, Value3, Value4, Value5, Value6, Value7);
-                Thread.Sleep(TimeSpan.FromMilliseconds(source.Skill.Template.EffectRepeatTick));
-            }
-        }
-        else
-        {
-            action?.Execute(caster, casterObj, target, targetObj, castObj, source.Skill, skillObject, time, Value1, Value2, Value3, Value4, Value5, Value6, Value7);
+            var template = source.Skill.Template;
+            var interval = TimeSpan.FromMilliseconds(Math.Max(1, template.EffectRepeatTick));
+            TaskManager.Instance.Schedule(new SpecialEffectRepeatTask(ExecuteAction), interval, interval, template.EffectRepeatCount - 1);
         }
     }
 }

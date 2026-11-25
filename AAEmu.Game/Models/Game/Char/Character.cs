@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Data;
@@ -1307,6 +1307,7 @@ public partial class Character : Unit, ICharacter
             if (level != previousLevel)
             {
                 Expedition?.OnCharacterRefresh(this);
+                Abilities?.SyncRacialAbilityToCharacterLevel();
                 BroadcastPacket(new SCLevelChangedPacket(ObjId, level), true);
             }
             if (Hp != previousHp || Mp != previousMp)
@@ -1347,6 +1348,7 @@ public partial class Character : Unit, ICharacter
         }
         if (change)
         {
+            Abilities?.SyncRacialAbilityToCharacterLevel();
             BroadcastPacket(new SCLevelChangedPacket(ObjId, Level), true);
             Achievements?.TrackSnapshot(CharRecordKind.CharLevel, 0, 0, Level);
             //StartRegen();
@@ -1636,16 +1638,18 @@ public partial class Character : Unit, ICharacter
         int[,] points = { { (int)kind, change } };
 
         SendPacket(new SCGamePointChangedPacket(points));
+        Events.RaiseGamePointsGained(kind, change);
     }
 
     public override int GetAbLevel(AbilityType type)
     {
         if (type == AbilityType.General) return Level;
-        return ExperienceManager.Instance.GetLevelFromExp(Abilities.Abilities[type].Exp);
+        return Abilities.GetAbilityLevel(type);
     }
 
     public void ResetSkillCooldown(uint skillId, bool gcd)
     {
+        Cooldowns.RemoveCooldown(skillId);
         SendPacket(new SCSkillCooldownResetPacket(this, skillId, 0, gcd));
     }
 
@@ -1657,6 +1661,7 @@ public partial class Character : Unit, ICharacter
         var packets = new CompressedGamePackets();
         foreach (var skillId in skillIds)
         {
+            Cooldowns.RemoveCooldown(skillId);
             packets.AddPacket(new SCSkillCooldownResetPacket(this, skillId, 0, triggerGcd));
         }
         SendPacket(packets);
@@ -1698,7 +1703,7 @@ public partial class Character : Unit, ICharacter
 
         if (attachedSlave != null)
         {
-            var shipModel = attachedSlave.ShipController?.ShipModel ?? ModelManager.Instance.GetShipModel(attachedSlave.ModelId);
+            var shipModel = attachedSlave.ShipModel ?? ModelManager.Instance.GetShipModel(attachedSlave.ModelId);
             if (shipModel != null)
             {
                 var deckProbeOffset = shipModel.MassBoxSizeZ * attachedSlave.Scale * 0.35f;

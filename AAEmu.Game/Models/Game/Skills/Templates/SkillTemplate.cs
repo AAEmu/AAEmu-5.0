@@ -1,6 +1,7 @@
 ﻿using System.Collections.Generic;
 
 using AAEmu.Game.Models.Game.Animation;
+using AAEmu.Game.Models.Game.Skills.Effects;
 using AAEmu.Game.Models.Game.Skills.Plots;
 
 namespace AAEmu.Game.Models.Game.Skills.Templates;
@@ -44,6 +45,7 @@ public class SkillTemplate
     public int TargetAreaAngle { get; set; }
     public int AbilityLevel { get; set; }
     public uint ChannelingDoodadId { get; set; }
+    public int[] CooldownTags { get; set; } = [];
     public int CooldownTagId { get; set; }
     public uint SkillControllerId { get; set; }
     public int RepeatCount { get; set; }
@@ -191,6 +193,15 @@ public class SkillTemplate
     public int WeaponGcdId { get; set; }
 
     public List<SkillEffect> Effects { get; set; }
+
+    internal DoodadItemChangeEffect GetItemChangeEffect()
+    {
+        if (Effects != null)
+            foreach (var effect in Effects)
+                if (effect.Template is DoodadItemChangeEffect change)
+                    return change;
+        return null;
+    }
 
     public SkillTemplate()
     {

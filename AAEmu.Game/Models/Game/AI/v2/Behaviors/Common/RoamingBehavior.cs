@@ -139,27 +139,52 @@ public class RoamingBehavior : BaseCombatBehavior
     private void MoveTowardsTarget(TimeSpan delta)
     {
         var moveSpeed = Ai.GetRealMovementSpeed(Ai.Owner.BaseMoveSpeed);
-        var stepSeconds = delta.Milliseconds / 1000.0;
+        var stepSeconds = delta.TotalSeconds;
+        var route = Ai.NextRouteStep(NpcRouteKind.Roam, 0, _targetRoamPosition, out var waypoint);
+        if (route == NpcRouteStep.Waiting)
+            return;
+        if (route == NpcRouteStep.Arrived)
+        {
+            CompleteRoaming();
+            return;
+        }
+        if (route == NpcRouteStep.Blocked)
+        {
+            CancelRoamingAttempt();
+            return;
+        }
 
         // Use the improved MoveTowards (NpcPathfindingImproved) which applies
         // NpcHeightResolver and the MaxVerticalStepDelta guard, preventing NPCs
         // from falling through raised floors when roaming.
-        var moveResult = Ai.Owner.WalkTowards(_targetRoamPosition, (float)(moveSpeed * stepSeconds), (float)stepSeconds, MinimumRoamingDistance);
+        var moveResult = Ai.Owner.WalkTowards(waypoint, (float)(moveSpeed * stepSeconds), (float)stepSeconds,
+            route == NpcRouteStep.Waypoint ? 0.5f : MinimumRoamingDistance);
+        if (route == NpcRouteStep.Waypoint && moveResult == MoveResult.Stuck)
+            Ai.ReportRouteStuck(NpcRouteKind.Roam, 0);
+
         switch (moveResult)
         {
             case MoveResult.ReachedDestination:
+                if (route == NpcRouteStep.Waypoint && Vector3.DistanceSquared(waypoint, _targetRoamPosition) > MinimumRoamingDistance * MinimumRoamingDistance)
+                    return;
                 CompleteRoaming();
                 return;
             case MoveResult.Stuck:
+                if (route == NpcRouteStep.Waypoint)
+                    return;
+                CancelRoamingAttempt();
+                return;
+
             case MoveResult.CannotMove:
                 CancelRoamingAttempt();
                 return;
         }
 
-        // Check if we reached the target by 3D distance (includeZAxis=true).
-        // 2D-only check would falsely complete roaming when the NPC is directly above/below
-        // the target, causing StopMovement to snap Z to terrain via GetReferenceHeight.
-        var distanceToTarget = MathUtil.CalculateDistance(Ai.Owner.Transform.World.Position, _targetRoamPosition, true);
+        var distanceToTarget = Ai.Owner.UsesGroundSurface
+            ? MathF.Sqrt(Vector3.DistanceSquared(
+                new Vector3(Ai.Owner.Transform.World.Position.X, Ai.Owner.Transform.World.Position.Y, 0f),
+                new Vector3(_targetRoamPosition.X, _targetRoamPosition.Y, 0f)))
+            : MathUtil.CalculateDistance(Ai.Owner.Transform.World.Position, _targetRoamPosition, true);
         if (distanceToTarget < MinimumRoamingDistance)
         {
             CompleteRoaming();
@@ -171,7 +196,11 @@ public class RoamingBehavior : BaseCombatBehavior
         _targetRoamPosition = Vector3.Zero;
         _nextRoamingTime = DateTime.UtcNow.AddSeconds(Rand.Next(MinRoamingDelay, MaxRoamingDelay));
         if (_isMoving)
+        {
             Ai.Owner.StopMovement();
+            _isMoving = false;
+            Ai.Owner.BroadcastPacket(new SCUnitModelPostureChangedPacket(Ai.Owner, Ai.Owner.AnimActionId, true), false);
+        }
     }
 
     private void CompleteRoaming()

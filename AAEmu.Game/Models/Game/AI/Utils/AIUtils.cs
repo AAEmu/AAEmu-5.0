@@ -13,9 +13,11 @@ namespace AAEmu.Game.Models.Game.AI.Utils;
 /// </summary>
 public static class AIUtils
 {
-    // Default roaming settings
-    private const float DefaultMaxRoamingDistance = 6.0f;
-    //private const float DefaultMaxHeightAdjustment = 0.5f;
+    internal static float RoamingOffset(float sample, float minimum, float maximum)
+    {
+        var displacement = (sample - 0.5f) * (maximum - minimum);
+        return displacement < 0f ? displacement - minimum : displacement + minimum;
+    }
 
     /// <summary>
     /// Calculates the next roaming position for an NPC within its idle area.
@@ -33,27 +35,20 @@ public static class AIUtils
         if (world != null)
             NpcHeightResolver.EnsureAnchorInitialized(owner, world);
 
-        var randomOffset = new Vector2(
-            (Rand.NextSingle() - 0.5f) * DefaultMaxRoamingDistance * 2,
-            (Rand.NextSingle() - 0.5f) * DefaultMaxRoamingDistance * 2);
-
-        var newPosition = new Vector3(
-            ai.IdlePosition.X + randomOffset.X,
-            ai.IdlePosition.Y + randomOffset.Y,
-            ai.IdlePosition.Z);
-
-        // For terrain-anchored NPCs, resolve height from world/navmesh so they follow terrain undulations.
-        // For elevated anchors (Spawner, InteriorFloor, etc.) keep the idle Z — GetReferenceHeight would
-        // return raw terrain height when static geometry data is absent, causing the roaming target to be
-        // placed underground and triggering StopMovement → Z-snap to terrain on arrival.
-        var heightState = ai.HeightState;
-        if (!heightState.IsInitialized || heightState.AnchorKind == NpcHeightAnchorKind.Terrain)
+        var min = owner.Template?.AiParams?.RoamingMinDistance ?? 1f;
+        var max = owner.Template?.AiParams?.RoamingMaxDistance ?? 6f;
+        for (var attempt = 0; attempt < 8; attempt++)
         {
-            newPosition.Z = ai.Owner.GetReferenceHeight(newPosition.X, newPosition.Y, newPosition.Z, ai.Owner.Transform.ZoneId);
+            var randomOffset = new Vector2(RoamingOffset(Random.Shared.NextSingle(), min, max),
+                RoamingOffset(Random.Shared.NextSingle(), min, max));
+            var newPosition = new Vector3(ai.IdlePosition.X + randomOffset.X,
+                ai.IdlePosition.Y + randomOffset.Y, ai.IdlePosition.Z);
+            var resolved = NpcHeightResolver.ResolveAnchoredPosition(ai, newPosition, world, NpcHeightResolutionContext.RoamingTarget);
+            if (!owner.UsesGroundSurface || MathF.Abs(resolved.Z - ai.IdlePosition.Z) <= 3f)
+                return resolved;
         }
-        // else: keep IdlePosition.Z — NPC roams at its anchor elevation
 
-        return newPosition;
+        return Vector3.Zero;
     }
 
     private static readonly System.Collections.Generic.Dictionary<AiParamType, System.Func<Npc, NpcAi>> _aiFactory =
