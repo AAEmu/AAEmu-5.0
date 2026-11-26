@@ -484,7 +484,15 @@ public class Unit : BaseUnit, IUnit
         var deathLostExp = 0;
         byte deathDurabilityLoss = 0;
         if (this is Character deadChar)
+        {
             deadChar.ApplyDeathPenalty(out deathLostExp, out deathDurabilityLoss);
+            // PvP murder gives the killer crime points; duels are exempt
+            if (killer is Character killerChar && killerChar != deadChar &&
+                !DuelManager.Instance.IsInDuel(deadChar.Id))
+            {
+                killerChar.AddCrimeAndSync(Character.CrimePerMurder);
+            }
+        }
 
         killer.BroadcastPacket(new SCUnitDeathPacket(ObjId, killReason, (Unit)killer, deathLostExp, deathDurabilityLoss), true);
         if (killer == this)

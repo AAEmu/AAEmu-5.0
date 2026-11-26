@@ -42,6 +42,11 @@ public class DuelManager : Singleton<DuelManager>
         return true;
     }
 
+    /// <summary>
+    /// Checks if the character is currently participating in a duel
+    /// </summary>
+    public bool IsInDuel(uint characterId) => _duels.ContainsKey(characterId);
+
     private void DuelAdd(Duel duel)
     {
         if (!_duels.ContainsKey(duel.Challenger.Id))

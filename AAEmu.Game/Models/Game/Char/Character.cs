@@ -2947,6 +2947,41 @@ public partial class Character : Unit, ICharacter
     }
 
     /// <summary>
+    /// Crime points gained for murdering a non-dueling player; reaching <see cref="WantedThreshold"/> applies the Wanted buff
+    /// </summary>
+    public const short CrimePerMurder = 10;
+    public const short WantedThreshold = 50;
+
+    /// <summary>
+    /// Adds crime, refreshes the Wanted buff and resyncs the character state to the client
+    /// </summary>
+    public void AddCrimeAndSync(int amount)
+    {
+        var old = CrimePoint;
+        AddCrime(amount);
+        if (CrimePoint == old)
+            return;
+        UpdateWantedBuff();
+        SendPacket(new SCCharacterStatePacket(this));
+    }
+
+    /// <summary>
+    /// Applies or removes the Wanted buff based on the current crime points
+    /// </summary>
+    public void UpdateWantedBuff()
+    {
+        if (CrimePoint >= WantedThreshold)
+        {
+            if (!Buffs.CheckBuff((uint)SkillConstants.Wanted))
+                Buffs.AddBuff((uint)SkillConstants.Wanted, this);
+        }
+        else
+        {
+            Buffs.RemoveBuff((uint)SkillConstants.Wanted);
+        }
+    }
+
+    /// <summary>
     /// Restores HP/MP back to their loaded values
     /// </summary>
     public void RestoreSavedHpMp()

@@ -43,6 +43,7 @@ public class CSBroadcastVisualOption_0_Packet() : GamePacket(CSOffsets.CSBroadca
         //Connection.ActiveChar.Buffs.AddBuff((uint)SkillConstants.PatronPlus, Connection.ActiveChar);
         //Connection.ActiveChar.Buffs.AddBuff((uint)SkillConstants.Patron, Connection.ActiveChar);
         //Connection.ActiveChar.Buffs.AddBuff((uint)SkillConstants.AuctionLicense, Connection.ActiveChar);
+        Connection.ActiveChar.UpdateWantedBuff();
 
         Logger.Info("CSBroadcastVisualOption_0 applying appellation buff: character {0}, owner {1}, active appellation {2}, active buff {3}",
             character.Name, character.Id, character.Appellations.ActiveAppellation, character.Appellations.ActiveAppellationBuffId);
