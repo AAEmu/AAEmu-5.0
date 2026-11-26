@@ -112,6 +112,12 @@ public partial class Character : Unit, ICharacter
     public int CrimeRecord { get; set; }
     public short CrimeScore { get; set; }
     public int JuryPoint { get; set; }
+
+    /// <summary>
+    /// UTC time when the character is released from jail; MinValue means not jailed
+    /// </summary>
+    public DateTime JailReleaseTime { get; set; }
+    public bool IsInJail => JailReleaseTime > DateTime.UtcNow;
     public DateTime DeleteRequestTime { get; set; }
     public DateTime TransferRequestTime { get; set; }
     public DateTime CreatedTime { get; set; }

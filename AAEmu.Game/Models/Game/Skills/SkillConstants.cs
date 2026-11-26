@@ -6,6 +6,8 @@ public enum SkillConstants : uint
     Shackle = 160,
     Snare = 27,
     Wanted = 3710,
+    ForcedArrest = 3619,
+    Trial = 3623,
     PermanentJailbreakTraces = 32033,
     Moored = 13817,
     CaptainsProtection = 21369,

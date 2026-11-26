@@ -50,6 +50,12 @@ public class CharacterOnlineTrackingTask : Task
                 character.Buffs.RemoveBuff((uint)SkillConstants.ArcheLife);
             }
 
+            // Release the character once the jail timer expires
+            if (character.JailReleaseTime != DateTime.MinValue && !character.IsInJail)
+            {
+                TrialManager.Instance.ReleaseFromJail(character);
+            }
+
             // Update character time
             var lastSeconds = Math.Floor(character.OnlineTime.TotalSeconds);
             character.OnlineTime += delta;

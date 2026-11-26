@@ -492,6 +492,12 @@ public class Unit : BaseUnit, IUnit
             {
                 killerChar.AddCrimeAndSync(Character.CrimePerMurder);
             }
+            // A wanted character who is caught (killed) gets the "jail or trial" choice
+            if (deadChar.CrimePoint >= Character.WantedThreshold && killer != deadChar &&
+                !DuelManager.Instance.IsInDuel(deadChar.Id))
+            {
+                TrialManager.Instance.RequestArrestChoice(deadChar);
+            }
         }
 
         killer.BroadcastPacket(new SCUnitDeathPacket(ObjId, killReason, (Unit)killer, deathLostExp, deathDurabilityLoss), true);

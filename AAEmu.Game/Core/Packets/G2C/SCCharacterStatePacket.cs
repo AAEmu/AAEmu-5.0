@@ -60,8 +60,8 @@ public class SCCharacterStatePacket : GamePacket
 
         stream.Write(_character.AutoUseAAPoint); // autoUseAAPoint (д.б. byte)
 
-        stream.Write(0);                // juryPoint
-        stream.Write(0);                // jailSeconds
+        stream.Write(_character.JuryPoint); // juryPoint
+        stream.Write((int)Math.Max(0, (_character.JailReleaseTime - DateTime.UtcNow).TotalSeconds)); // jailSeconds
 
         stream.Write(0L);               // bountyMoney moneyAmount
         stream.Write(0L);               // bountyTime
