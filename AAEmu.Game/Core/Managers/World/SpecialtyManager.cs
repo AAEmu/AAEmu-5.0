@@ -322,6 +322,8 @@ public class SpecialtyManager : Singleton<SpecialtyManager>
         var sellerShare = 0.80f; // 80% default, set this to 1f for packs that don't share profit
 
         var interestRate = 5;
+        if (player.Connection?.Payment?.IsPatron == true)
+            interestRate += 2; // Patron (Меценат) specialty sales bonus
 
         var finalPriceNoInterest = basePrice * (priceRatio / 100f);
         var interest = finalPriceNoInterest * (interestRate / 100f);

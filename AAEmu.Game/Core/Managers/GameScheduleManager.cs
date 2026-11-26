@@ -3,7 +3,14 @@ using System.Collections.Generic;
 using System.Linq;
 
 using AAEmu.Commons.Utils;
+using AAEmu.Game.Core.Packets.G2C;
 using AAEmu.Game.GameData;
+using AAEmu.Game.Models.Game;
+using AAEmu.Game.Models.Game.Char;
+using AAEmu.Game.Models.Game.Items;
+using AAEmu.Game.Models.Game.Items.Actions;
+using AAEmu.Game.Models.Game.Mails;
+using AAEmu.Game.Models.Game.Mails.Static;
 using AAEmu.Game.Models.Game.Schedules;
 
 using NCrontab;
@@ -997,5 +1004,89 @@ public class GameScheduleManager : Singleton<GameScheduleManager>
         }
 
         return matchingPeriods;
+    }
+
+    /// <summary>
+    /// Grants the one-shot schedule items tied to a premium account attribute (kind_id 5, kind_value matches),
+    /// as observed on Patron activation: auto_take_delay 0 goes to the bag, otherwise it is sent by mail.
+    /// With resetGave the gifts are regranted daily while the attribute is active (once per account per day).
+    /// </summary>
+    public void GrantPremiumScheduleItems(Character character, uint kindValue, bool resetGave = false)
+    {
+        var now = DateTime.UtcNow;
+        var mails = new List<BaseMail>();
+        var granted = false;
+
+        foreach (var si in _scheduleItems.Values)
+        {
+            if (si.KindId != 5 || si.KindValue != kindValue || !si.OnAir)
+                continue;
+
+            // Zero date parts mean unbounded, unlike GetMatchingPeriods which falls back to today
+            var startDate = CreateDate(si.StYear, si.StMonth, si.StDay, si.StHour, si.StMin, DateTime.MinValue) ?? DateTime.MinValue;
+            var endDate = CreateDate(si.EdYear, si.EdMonth, si.EdDay, si.EdHour, si.EdMin, DateTime.MaxValue) ?? DateTime.MaxValue;
+            if (now < startDate || now > endDate)
+                continue;
+
+            var clock = AccountManager.Instance.GetDivineClock(character.AccountId, si.Id);
+            if (resetGave && clock.Updated.Date >= now.Date)
+                continue;
+            var gave = resetGave ? 0 : clock.Gave;
+            if (gave >= si.GiveMax)
+                continue;
+
+            if (si.AutoTakeDelay > 0)
+            {
+                var itemTemplate = ItemManager.Instance.GetTemplate(si.ItemId);
+                if (itemTemplate == null)
+                    continue;
+                var itemGrade = itemTemplate.FixedGrade;
+                if (itemGrade <= 0)
+                    itemGrade = 0;
+                var item = ItemManager.Instance.Create(si.ItemId, (int)si.ItemCount, (byte)itemGrade);
+                item.OwnerId = character.Id;
+                item.SlotType = SlotType.MailAttachment;
+
+                var mail = new BaseMail();
+                mail.MailType = MailType.SysExpress;
+                mail.Title = IsNullOrEmpty(si.MailTitle) ? "title" : si.MailTitle;
+                mail.ReceiverName = character.Name;
+                mail.Header.SenderId = (uint)SystemMailSenderKind.None;
+                mail.Header.SenderName = ".scheduleitem";
+                mail.Header.ReceiverId = character.Id;
+                mail.Body.Text = IsNullOrEmpty(si.MailBody) ? "body" : si.MailBody;
+                mail.Body.SendDate = now;
+                mail.Body.RecvDate = now;
+                mail.Body.Attachments.Add(item);
+                mails.Add(mail);
+
+                character.SendPacket(new SCScheduleItemSentPacket(si.Id, true));
+            }
+            else
+            {
+                character.Inventory.Bag.AcquireDefaultItem(ItemTaskType.TakeScheduleItem, si.ItemId, (int)si.ItemCount);
+            }
+
+            var entry = character.ScheduleItems.FirstOrDefault(x => x.ScheduleItemId == si.Id);
+            if (entry == null)
+            {
+                entry = new ScheduleItem { ScheduleItemId = si.Id };
+                character.ScheduleItems.Add(entry);
+            }
+            entry.Gave = (byte)(gave + 1);
+            entry.Cumulated = 0;
+            entry.Updated = now;
+            AccountManager.Instance.UpdateDivineClock(character.AccountId, si.Id, entry.Cumulated, (sbyte)entry.Gave);
+            granted = true;
+        }
+
+        if (!granted)
+            return;
+
+        character.SendPacket(new SCScheduleItemUpdatePacket(character.ScheduleItems));
+        foreach (var mail in mails)
+        {
+            mail.Send();
+        }
     }
 }

@@ -15,5 +15,6 @@ public enum SkillConstants : uint
     PatronStatus = 8000001,
     Patron = 8000011,
     PatronPlus = 8000204,
-    AuctionLicense = 8000012
+    AuctionLicense = 8000012,
+    ArcheLife = 20514
 }

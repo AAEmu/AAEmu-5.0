@@ -34,8 +34,12 @@ public class CSBroadcastVisualOption_0_Packet() : GamePacket(CSOffsets.CSBroadca
             character.Buffs.AddBuff(new Buff(character, character, casterObj, buffTemplate, null, DateTime.UtcNow) { Passive = true });
         }
         character.Breath = character.LungCapacity;
-        // TODO: Fix the patron and auction house license buff issue
-        Connection.ActiveChar.Buffs.AddBuff((uint)SkillConstants.PatronStatus, Connection.ActiveChar);
+        if (Connection.Payment.IsPatron)
+        {
+            Connection.ActiveChar.Buffs.AddBuff((uint)SkillConstants.ArcheLife, Connection.ActiveChar);
+            Connection.SendPacket(new SCAccountAttribute2Packet(2, Connection.Payment.PremiumKind, 0xFF, 0,
+                Connection.Payment.PremiumStart, Connection.Payment.PremiumEnd));
+        }
         //Connection.ActiveChar.Buffs.AddBuff((uint)SkillConstants.PatronPlus, Connection.ActiveChar);
         //Connection.ActiveChar.Buffs.AddBuff((uint)SkillConstants.Patron, Connection.ActiveChar);
         //Connection.ActiveChar.Buffs.AddBuff((uint)SkillConstants.AuctionLicense, Connection.ActiveChar);

@@ -2029,7 +2029,7 @@ public partial class Character : Unit, ICharacter
         var repairCost = 0;
         uint repairedItems = 0;
 
-        var isPremium = Buffs.CheckBuff((uint)SkillConstants.PatronStatus);
+        var isPremium = Connection?.Payment?.IsPatron ?? false;
 
         foreach (var item in items)
         {

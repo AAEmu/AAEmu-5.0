@@ -38,6 +38,11 @@ public class AccountManager : Singleton<AccountManager>
         var lastLogin = UpdateLoginTime(connection.AccountId, DateTime.UtcNow);
         var accountDetails = GetAccountDetails(connection.AccountId);
 
+        var (premiumKind, premiumStart, premiumEnd) = GetAccountPremium(connection.AccountId);
+        connection.Payment.PremiumKind = premiumKind;
+        connection.Payment.PremiumStart = premiumStart;
+        connection.Payment.PremiumEnd = premiumEnd;
+
         var lsi = GetDivineClock(connection.AccountId);
         if (lsi?.Count == 0)
         {
@@ -416,6 +421,90 @@ public class AccountManager : Singleton<AccountManager>
                                           "VALUES (@account_id, @schedule_item_id, @cumulated, @gave)";
                     command.ExecuteNonQuery();
                 }
+            }
+            catch (Exception e)
+            {
+                Logger.Error($"{e.Message}\n{e.StackTrace}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Returns the premium account attribute (kind_value, start, end) stored in accounts
+    /// </summary>
+    public (uint Kind, DateTime Start, DateTime End) GetAccountPremium(ulong accountId)
+    {
+        object accLock;
+        lock (_locks)
+        {
+            if (!_locks.TryGetValue(accountId, out accLock))
+            {
+                accLock = new object();
+                _locks.Add(accountId, accLock);
+            }
+        }
+        lock (accLock)
+        {
+            try
+            {
+                using var connection = MySQL.CreateConnection();
+                using var command = connection.CreateCommand();
+                command.CommandText = "SELECT premium_kind, premium_start, premium_end FROM accounts WHERE account_id = @account_id";
+                command.Parameters.AddWithValue("@account_id", accountId);
+                command.Prepare();
+                using var reader = command.ExecuteReader();
+                if (reader.Read())
+                {
+                    return (reader.GetUInt32("premium_kind"), reader.GetDateTime("premium_start"), reader.GetDateTime("premium_end"));
+                }
+            }
+            catch (Exception e)
+            {
+                Logger.Error($"{e.Message}\n{e.StackTrace}");
+            }
+        }
+
+        return (0, DateTime.MinValue, DateTime.MinValue);
+    }
+
+    /// <summary>
+    /// Checks if the account currently has an active Patron (Меценат) attribute
+    /// </summary>
+    public bool IsAccountPatron(ulong accountId)
+    {
+        var (kind, start, end) = GetAccountPremium(accountId);
+        var now = DateTime.UtcNow;
+        return kind >= 3 && now >= start && now <= end;
+    }
+
+    /// <summary>
+    /// Updates the premium account attribute (kind_value, start, end) for given account
+    /// </summary>
+    public void UpdateAccountPremium(ulong accountId, uint kind, DateTime start, DateTime end)
+    {
+        object accLock;
+        lock (_locks)
+        {
+            if (!_locks.TryGetValue(accountId, out accLock))
+            {
+                accLock = new object();
+                _locks.Add(accountId, accLock);
+            }
+        }
+        lock (accLock)
+        {
+            try
+            {
+                using var connection = MySQL.CreateConnection();
+                using var command = connection.CreateCommand();
+                command.CommandText = "UPDATE accounts SET premium_kind = @kind, premium_start = @start, premium_end = @end" +
+                                      " WHERE account_id = @account_id";
+                command.Parameters.AddWithValue("@kind", kind);
+                command.Parameters.AddWithValue("@start", start);
+                command.Parameters.AddWithValue("@end", end);
+                command.Parameters.AddWithValue("@account_id", accountId);
+                command.Prepare();
+                command.ExecuteNonQuery();
             }
             catch (Exception e)
             {

@@ -22,7 +22,7 @@ public class CSPremiumServiceMsgPacket : GamePacket
                 Connection.SendPacket(new SCAccountWarnedCodePacket(1, 0,""));
                 break;
             case 2:
-                Connection.SendPacket(new SCAccountWarnedCodePacket(2, 7, ""));
+                Connection.SendPacket(new SCAccountWarnedCodePacket(1, 7, ""));
                 break;
             case 3:
                 Connection.SendPacket(new SCAccountWarnedCodePacket(2, 0, "Premium ..."));

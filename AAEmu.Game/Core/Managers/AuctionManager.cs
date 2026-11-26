@@ -30,6 +30,17 @@ public class AuctionManager : Singleton<AuctionManager>
 
     private static int MaxListingFee = 1000000; // 100g, 100 copper coins = 1 silver, 100 silver = 1 gold.
 
+    /// <summary>
+    /// Listing fee with the Patron (Меценат) -25% discount
+    /// </summary>
+    private static int CalculateListingFee(double directMoney, int duration, bool isPatron)
+    {
+        var fee = directMoney * .01 * (duration - 8 + 1);
+        if (isPatron)
+            fee *= .75;
+        return (int)Math.Min(fee, MaxListingFee);
+    }
+
     private void RemoveAuctionLotSold(AuctionLot itemToRemove, string buyer, int soldAmount)
     {
         if (!AuctionLots.Contains(itemToRemove))
@@ -43,21 +54,21 @@ public class AuctionManager : Singleton<AuctionManager>
             var itemList = new Item[10].ToList();
             itemList[0] = newItem;
 
-            var moneyAfterFee = soldAmount * .9;
+            var isPatronSeller = AccountManager.Instance.IsAccountPatron(NameManager.Instance.GetCharaterAccount(itemToRemove.ClientId));
+            var moneyAfterFee = soldAmount * (isPatronSeller ? .925 : .9);
             var moneyToSend = new int[3];
             moneyToSend[0] = (int)moneyAfterFee;
 
-            var recalculatedFee = itemToRemove.DirectMoney * .01 * ((int)itemToRemove.Duration - 8 + 1);
-            if (recalculatedFee > MaxListingFee) recalculatedFee = MaxListingFee;
+            var recalculatedFee = CalculateListingFee(itemToRemove.DirectMoney, (int)itemToRemove.Duration, isPatronSeller);
 
             if (itemToRemove.ClientName != "")
             {
-                var sellMail = new MailForAuction(newItem, itemToRemove.ClientId, soldAmount, (int)recalculatedFee);
+                var sellMail = new MailForAuction(newItem, itemToRemove.ClientId, soldAmount, recalculatedFee);
                 sellMail.FinalizeForSaleSeller((int)moneyAfterFee, (int)(soldAmount - moneyAfterFee));
                 sellMail.Send();
             }
 
-            var buyMail = new MailForAuction(newItem, itemToRemove.ClientId, soldAmount, (int)recalculatedFee);
+            var buyMail = new MailForAuction(newItem, itemToRemove.ClientId, soldAmount, recalculatedFee);
             var buyerId = NameManager.Instance.GetCharacterId(buyer);
             buyMail.FinalizeForSaleBuyer(buyerId);
             buyMail.Send();
@@ -72,21 +83,21 @@ public class AuctionManager : Singleton<AuctionManager>
         var itemTemplate = ItemManager.Instance.GetItemTemplateFromItemId(auctionLot.Item.TemplateId);
         var newItem = ItemManager.Instance.Create(itemTemplate.Id, count, auctionLot.Item.Grade);
 
-        var moneyAfterFee = soldAmount * .9;
+        var isPatronSeller = AccountManager.Instance.IsAccountPatron(NameManager.Instance.GetCharaterAccount(auctionLot.ClientId));
+        var moneyAfterFee = soldAmount * (isPatronSeller ? .925 : .9);
 
-        var recalculatedFee = auctionLot.DirectMoney * .01 * ((int)auctionLot.Duration - 8 + 1);
-        if (recalculatedFee > MaxListingFee) recalculatedFee = MaxListingFee;
+        var recalculatedFee = CalculateListingFee(auctionLot.DirectMoney, (int)auctionLot.Duration, isPatronSeller);
 
         if (auctionLot.ClientName != "")
         {
             // We send the owner a portion of the purchase money.
-            var sellMail = new MailForAuction(newItem, auctionLot.ClientId, soldAmount, (int)recalculatedFee);
+            var sellMail = new MailForAuction(newItem, auctionLot.ClientId, soldAmount, recalculatedFee);
             sellMail.FinalizeForSaleSeller((int)moneyAfterFee, (int)(soldAmount - moneyAfterFee));
             sellMail.Send();
         }
 
         // Send the purchased item to the buyer
-        var buyMail = new MailForAuction(newItem, auctionLot.ClientId, soldAmount, (int)recalculatedFee);
+        var buyMail = new MailForAuction(newItem, auctionLot.ClientId, soldAmount, recalculatedFee);
         var buyerId = NameManager.Instance.GetCharacterId(buyer);
         buyMail.FinalizeForSaleBuyer(buyerId);
         buyMail.Send();
@@ -115,12 +126,12 @@ public class AuctionManager : Singleton<AuctionManager>
                 itemList[0] = newItem;
 
                 // TODO: Read this from saved data
-                var recalculatedFee = itemToRemove.DirectMoney * .01 * ((int)itemToRemove.Duration - 8 + 1);
-                if (recalculatedFee > MaxListingFee) recalculatedFee = MaxListingFee;
+                var recalculatedFee = CalculateListingFee(itemToRemove.DirectMoney, (int)itemToRemove.Duration,
+                    AccountManager.Instance.IsAccountPatron(NameManager.Instance.GetCharaterAccount(itemToRemove.ClientId)));
 
                 if (itemToRemove.ClientName != "")
                 {
-                    var failMail = new MailForAuction(newItem, itemToRemove.ClientId, itemToRemove.DirectMoney, (int)recalculatedFee);
+                    var failMail = new MailForAuction(newItem, itemToRemove.ClientId, itemToRemove.DirectMoney, recalculatedFee);
                     failMail.FinalizeForFail();
                     failMail.Send();
                 }
@@ -154,10 +165,10 @@ public class AuctionManager : Singleton<AuctionManager>
             itemList[0] = newItem;
 
             // TODO: Read this from saved data
-            var recalculatedFee = auctionItem.DirectMoney * .01 * ((int)auctionItem.Duration - 8 + 1);
-            if (recalculatedFee > MaxListingFee) recalculatedFee = MaxListingFee;
+            var recalculatedFee = CalculateListingFee(auctionItem.DirectMoney, (int)auctionItem.Duration,
+                AccountManager.Instance.IsAccountPatron(NameManager.Instance.GetCharaterAccount(auctionItem.ClientId)));
 
-            var cancelMail = new MailForAuction(newItem, auctionItem.ClientId, auctionItem.DirectMoney, (int)recalculatedFee);
+            var cancelMail = new MailForAuction(newItem, auctionItem.ClientId, auctionItem.DirectMoney, recalculatedFee);
             cancelMail.FinalizeForCancel();
             cancelMail.Send();
         }
@@ -235,10 +246,10 @@ public class AuctionManager : Singleton<AuctionManager>
                 moneyArray[0] = auctionLot.BidMoney;
 
                 // TODO: Read this from saved data
-                var recalculatedFee = auctionLot.DirectMoney * .01 * ((int)auctionLot.Duration - 8 + 1);
-                if (recalculatedFee > MaxListingFee) recalculatedFee = MaxListingFee;
+                var recalculatedFee = CalculateListingFee(auctionLot.DirectMoney, (int)auctionLot.Duration,
+                    AccountManager.Instance.IsAccountPatron(NameManager.Instance.GetCharaterAccount(auctionLot.ClientId)));
 
-                var cancelMail = new MailForAuction(auctionLot.Item.TemplateId, auctionLot.ClientId, auctionLot.DirectMoney, (int)recalculatedFee);
+                var cancelMail = new MailForAuction(auctionLot.Item.TemplateId, auctionLot.ClientId, auctionLot.DirectMoney, recalculatedFee);
                 cancelMail.FinalizeForBidFail(auctionLot.BidderId, auctionLot.BidMoney);
                 cancelMail.Send();
             }
@@ -732,14 +743,9 @@ public class AuctionManager : Singleton<AuctionManager>
             return;
         }
 
-        var auctionFee = lot.DirectMoney * .01 * ((int)duration - 8 + 1);
+        var auctionFee = CalculateListingFee(lot.DirectMoney, (int)duration, player.Connection?.Payment?.IsPatron == true);
 
-        if (auctionFee > MaxListingFee)
-        {
-            auctionFee = MaxListingFee;
-        }
-
-        if (!player.ChangeMoney(SlotType.Bag, -(int)auctionFee))
+        if (!player.ChangeMoney(SlotType.Bag, -auctionFee))
         {
             player.SendErrorMessage(ErrorMessageType.CanNotPutupMoney);
             return;

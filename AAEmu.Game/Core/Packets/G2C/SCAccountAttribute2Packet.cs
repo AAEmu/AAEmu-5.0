@@ -7,31 +7,31 @@ namespace AAEmu.Game.Core.Packets.G2C;
 
 public class SCAccountAttribute2Packet : GamePacket
 {
-    private readonly byte _AccountAttributeKind;
+    private readonly byte _kind;
     private readonly uint _extraKind;
     private readonly byte _worldId;
     private readonly uint _count;
     private readonly DateTime _startDate;
-    private readonly DateTime _endData;
+    private readonly DateTime _endDate;
 
-    public SCAccountAttribute2Packet() : base(SCOffsets.SCAccountAttribute2Packet, 5)
+    public SCAccountAttribute2Packet(byte kind, uint extraKind, byte worldId, uint count, DateTime startDate, DateTime endDate) : base(SCOffsets.SCAccountAttribute2Packet, 5)
     {
-        _AccountAttributeKind = 1;
-        _extraKind = 0;
-        _worldId = 0x1;
-        _count = 0;
-        _startDate = DateTime.Now;
-        _endData = DateTime.MinValue;
+        _kind = kind;
+        _extraKind = extraKind;
+        _worldId = worldId;
+        _count = count;
+        _startDate = startDate;
+        _endDate = endDate;
     }
 
     public override PacketStream Write(PacketStream stream)
     {
-        stream.Write(_AccountAttributeKind);
+        stream.Write(_kind);
         stream.Write(_extraKind);
         stream.Write(_worldId);
         stream.Write(_count);
         stream.Write(_startDate);
-        stream.Write(_endData);
+        stream.Write(_endDate);
         return stream;
     }
 }

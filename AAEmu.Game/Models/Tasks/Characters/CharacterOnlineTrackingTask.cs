@@ -6,6 +6,7 @@ using AAEmu.Game.Core.Managers.World;
 using AAEmu.Game.Core.Packets.G2C;
 using AAEmu.Game.Models.Game.Achievement.Enums;
 using AAEmu.Game.Models.Game.Char;
+using AAEmu.Game.Models.Game.Skills;
 
 namespace AAEmu.Game.Models.Tasks.Characters;
 
@@ -41,6 +42,13 @@ public class CharacterOnlineTrackingTask : Task
         foreach (var character in WorldManager.Instance.GetAllCharacters())
         {
             CheckDailyReset(character);
+
+            // The ArcheLife patron buff is permanent; drop it once the account attribute expires
+            if (character.Connection is { Payment.IsPatron: false } &&
+                character.Buffs.CheckBuff((uint)SkillConstants.ArcheLife))
+            {
+                character.Buffs.RemoveBuff((uint)SkillConstants.ArcheLife);
+            }
 
             // Update character time
             var lastSeconds = Math.Floor(character.OnlineTime.TotalSeconds);
@@ -104,6 +112,10 @@ public class CharacterOnlineTrackingTask : Task
 
         character.Quests?.ResetDailyQuests(true);
         character.TodayAssignments?.Reset(true);
+        if (character.Connection?.Payment is { IsPatron: true } payment)
+        {
+            GameScheduleManager.Instance.GrantPremiumScheduleItems(character, payment.PremiumKind, resetGave: true);
+        }
         lastDailyResetCheck[character.Id] = todayUtc;
     }
 
