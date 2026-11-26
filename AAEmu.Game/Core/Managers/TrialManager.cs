@@ -117,6 +117,38 @@ public class TrialManager : Singleton<TrialManager>
     public Trial GetTrial(uint trialId) => _trials.Values.FirstOrDefault(t => t.TrialId == trialId);
 
     /// <summary>
+    /// Records a juror's vote (true = not guilty) and notifies the defendant of the ok-count
+    /// </summary>
+    public void CastVote(Trial trial, int juryNumber, bool notGuilty)
+    {
+        if (trial == null || trial.State != 3 || trial.Votes.ContainsKey(juryNumber))
+            return;
+        trial.Votes[juryNumber] = notGuilty;
+        if (notGuilty)
+            trial.OkCount++;
+        else
+            trial.GuiltyCount++;
+        trial.Defendant?.SendPacket(new SCChangeJuryOKCountPacket(trial.OkCount, trial.RequiredOk));
+    }
+
+    /// <summary>
+    /// Bot jurors cast random votes staggered across the voting window
+    /// </summary>
+    private void ScheduleBotVotes(Trial trial)
+    {
+        for (var j = 1; j <= trial.JuryTotal; j++)
+        {
+            var juryNumber = j;
+            var delay = Rand.Next(5000, 290000);
+            TaskManager.Instance.Schedule(new ResetAttemptsTask(() =>
+            {
+                if (trial.State == 3)
+                    CastVote(trial, juryNumber, Rand.Next(2) == 0);
+            }), TimeSpan.FromMilliseconds(delay));
+        }
+    }
+
+    /// <summary>
     /// Emits SCChangeTrialState and schedules the next state. Timings follow the official log.
     /// </summary>
     private void SetState(Trial trial, byte state, uint durationMs)
@@ -138,9 +170,12 @@ public class TrialManager : Singleton<TrialManager>
                 break;
             case 3: // voting
                 Announce(trial, "trial_started", 1, trial.Defendant.Name);
+                ScheduleBotVotes(trial);
                 ScheduleState(trial, 4, 60000, durationMs);
                 break;
             case 4: // verdict
+                trial.VerdictNotGuilty = trial.OkCount >= trial.RequiredOk;
+                SendTrialInfo(trial);
                 ScheduleState(trial, 5, 180000, durationMs);
                 break;
             case 5: // sentence
