@@ -43,7 +43,7 @@ public class SCTrialInfoPacket : GamePacket
         stream.Write(_total);
         stream.Write(_cur);
         stream.Write(_crimeRecord);
-        stream.Write(_botReport);
+        stream.Write((ushort)_botReport); // ushort in 5.0.7.0 (body is 42 bytes, not 44)
         return stream;
     }
 
