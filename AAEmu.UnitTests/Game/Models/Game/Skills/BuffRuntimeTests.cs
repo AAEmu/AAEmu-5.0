@@ -61,6 +61,42 @@ public sealed class BuffRuntimeTests : IDisposable
     }
 
     [Fact]
+    public void LongboardStompOverheatsIntoLockoutAtTheFourthStack()
+    {
+        var stomp = new BuffTemplate { Id = 13727, StackRule = BuffStackRule.Multiple, MaxStack = 4, TransformBuffId = 13728, Duration = 10000 };
+        _templates[13728] = new BuffTemplate { Id = 13728, StackRule = BuffStackRule.Refresh, MaxStack = 1, Duration = 15000 };
+        for (var i = 0; i < 3; i++)
+            Apply(_caster, stomp);
+        Assert.True(_owner.Buffs.CheckBuff(13727));
+        Assert.False(_owner.Buffs.CheckBuff(13728));
+        Apply(_caster, stomp);
+        Assert.False(_owner.Buffs.CheckBuff(13727));
+        Assert.True(_owner.Buffs.CheckBuff(13728));
+    }
+
+    [Fact]
+    public void LongboardStompOverheatCounterResetsOnceTheBuffLapses()
+    {
+        var stomp = new BuffTemplate { Id = 13727, StackRule = BuffStackRule.Multiple, MaxStack = 4, TransformBuffId = 13728, Duration = 10000 };
+        _templates[13728] = new BuffTemplate { Id = 13728, StackRule = BuffStackRule.Refresh, MaxStack = 1, Duration = 15000 };
+        Apply(_caster, stomp);
+        Apply(_caster, stomp);
+        Apply(_caster, stomp);
+        var active = _owner.Buffs.GetEffectFromBuffId(13727);
+        Assert.Equal(3, active.Stack);
+        active.Exit(); // the 10s buff lapses; the hidden counter must start over
+        Assert.False(_owner.Buffs.CheckBuff(13727));
+        Apply(_caster, stomp);
+        Apply(_caster, stomp);
+        Apply(_caster, stomp);
+        Assert.True(_owner.Buffs.CheckBuff(13727));
+        Assert.False(_owner.Buffs.CheckBuff(13728));
+        Apply(_caster, stomp);
+        Assert.False(_owner.Buffs.CheckBuff(13727));
+        Assert.True(_owner.Buffs.CheckBuff(13728));
+    }
+
+    [Fact]
     public void TriggerObservesOwnerDamageAndStopsAfterDispel()
     {
         var template = new BuffTemplate { Id = 101, MaxStack = 1, StackRule = BuffStackRule.Refresh };
