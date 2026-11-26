@@ -207,9 +207,27 @@ public class TrialManager : Singleton<TrialManager>
     private void FinishTrial(Trial trial)
     {
         _trials.TryRemove(trial.Defendant.Id, out _);
-        trial.Defendant?.Buffs.RemoveBuff((uint)SkillConstants.Trial);
-        // Verdict effects (crime deduction / jail) are applied in the verdict stage
-        Logger.Info($"Trial {trial.TrialId} finished");
+        var c = trial.Defendant;
+        if (c == null)
+            return;
+        c.Buffs.RemoveBuff((uint)SkillConstants.Trial);
+
+        if (trial.VerdictNotGuilty)
+        {
+            // Acquittal: deduct all current crime points (as in the official log)
+            var deducted = c.CrimePoint;
+            Announce(trial, "trial_not_guilty", 1, c.Name);
+            c.AddCrimeAndSync(-deducted);
+            if (deducted > 0)
+                Announce(trial, "crime_point_deducted_by_not_guilty", 2, c.Name, deducted.ToString());
+        }
+        else
+        {
+            // Guilty: serve the jail time
+            Announce(trial, "trial_guilty", 1, c.Name);
+            JailCharacter(c, JailMinutesForCrime(c.CrimePoint));
+        }
+        Logger.Info($"Trial {trial.TrialId} finished: {(trial.VerdictNotGuilty ? "not guilty" : "guilty")}");
     }
 
     private void CancelTrial(Trial trial)
